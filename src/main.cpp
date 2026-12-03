@@ -1,0 +1,207 @@
+// main.cpp - stage-1 SERIAL detection pipeline with per-stage timing.
+//
+//   [decode] -> [H2D] -> [preprocess] -> [inference] -> [D2H] -> [postprocess] -> [draw+write]
+//     CPU       copy        GPU             GPU          copy        CPU              CPU
+//
+// "Serial" means frame N+1 starts only after frame N is completely done.
+// This is the baseline: latency per frame = sum of all stages.
+// Stage 2 will overlap stages across frames to raise throughput.
+//
+// Usage:
+//   det_pipeline --engine yolo11n_fp16.engine --input video.mp4
+//                [--output out.mp4] [--csv timings.csv]
+//                [--max-frames N] [--warmup 30] [--conf 0.25]
+#include <cuda_runtime.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <opencv2/core.hpp>
+#include <opencv2/imgproc.hpp>
+#include <opencv2/videoio.hpp>
+#include <string>
+#include <vector>
+
+#include "common.h"
+#include "postprocess.h"
+#include "preprocess.h"
+#include "stage_timer.h"
+#include "trt_detector.h"
+
+static const char* kCocoNames[80] = {
+    "person", "bicycle", "car", "motorcycle", "airplane", "bus", "train", "truck", "boat",
+    "traffic light", "fire hydrant", "stop sign", "parking meter", "bench", "bird", "cat", "dog",
+    "horse", "sheep", "cow", "elephant", "bear", "zebra", "giraffe", "backpack", "umbrella",
+    "handbag", "tie", "suitcase", "frisbee", "skis", "snowboard", "sports ball", "kite",
+    "baseball bat", "baseball glove", "skateboard", "surfboard", "tennis racket", "bottle",
+    "wine glass", "cup", "fork", "knife", "spoon", "bowl", "banana", "apple", "sandwich", "orange",
+    "broccoli", "carrot", "hot dog", "pizza", "donut", "cake", "chair", "couch", "potted plant",
+    "bed", "dining table", "toilet", "tv", "laptop", "mouse", "remote", "keyboard", "cell phone",
+    "microwave", "oven", "toaster", "sink", "refrigerator", "book", "clock", "vase", "scissors",
+    "teddy bear", "hair drier", "toothbrush"};
+
+struct Args {
+    std::string engine, input, output, csv = "timings.csv";
+    int max_frames = -1, warmup = 30;
+    float conf = 0.25f;
+};
+
+static Args parse_args(int argc, char** argv) {
+    Args a;
+    for (int i = 1; i < argc; ++i) {
+        std::string k = argv[i];
+        auto next = [&]() -> std::string {
+            if (i + 1 >= argc) { std::fprintf(stderr, "missing value for %s\n", k.c_str()); std::exit(1); }
+            return argv[++i];
+        };
+        if (k == "--engine") a.engine = next();
+        else if (k == "--input") a.input = next();
+        else if (k == "--output") a.output = next();
+        else if (k == "--csv") a.csv = next();
+        else if (k == "--max-frames") a.max_frames = std::atoi(next().c_str());
+        else if (k == "--warmup") a.warmup = std::atoi(next().c_str());
+        else if (k == "--conf") a.conf = static_cast<float>(std::atof(next().c_str()));
+        else { std::fprintf(stderr, "unknown arg %s\n", k.c_str()); std::exit(1); }
+    }
+    if (a.engine.empty() || a.input.empty()) {
+        std::fprintf(stderr, "usage: %s --engine E --input VIDEO [--output OUT.mp4] [--csv F] "
+                             "[--max-frames N] [--warmup N] [--conf C]\n", argv[0]);
+        std::exit(1);
+    }
+    return a;
+}
+
+static void draw(cv::Mat& img, const std::vector<Detection>& dets) {
+    for (const auto& d : dets) {
+        cv::Rect r(cv::Point(int(d.x1), int(d.y1)), cv::Point(int(d.x2), int(d.y2)));
+        cv::rectangle(img, r, cv::Scalar(0, 255, 0), 2);
+        char label[64];
+        std::snprintf(label, sizeof(label), "%s %.2f", kCocoNames[d.class_id % 80], d.score);
+        cv::putText(img, label, r.tl() + cv::Point(0, -4), cv::FONT_HERSHEY_SIMPLEX, 0.5,
+                    cv::Scalar(0, 255, 0), 1);
+    }
+}
+
+int main(int argc, char** argv) {
+    Args args = parse_args(argc, argv);
+
+    // ---- Setup (done once, not timed) ------------------------------------
+    TrtDetector det(args.engine);
+    const int num_classes = det.num_channels_out() - 4;
+
+    cv::VideoCapture cap(args.input);  // works for files and rtsp:// URLs
+    if (!cap.isOpened()) { std::fprintf(stderr, "cannot open %s\n", args.input.c_str()); return 1; }
+    const int W = static_cast<int>(cap.get(cv::CAP_PROP_FRAME_WIDTH));
+    const int H = static_cast<int>(cap.get(cv::CAP_PROP_FRAME_HEIGHT));
+    const double src_fps = cap.get(cv::CAP_PROP_FPS);
+    std::printf("input %dx%d @ %.1f fps, network %dx%d, %d classes\n", W, H, src_fps,
+                det.input_w(), det.input_h(), num_classes);
+
+    cv::VideoWriter writer;
+    if (!args.output.empty())
+        writer.open(args.output, cv::VideoWriter::fourcc('m', 'p', '4', 'v'),
+                    src_fps > 0 ? src_fps : 30, cv::Size(W, H));
+
+    cudaStream_t stream;
+    CUDA_CHECK(cudaStreamCreate(&stream));
+
+    // Device buffer for one raw BGR frame (uploaded each iteration).
+    uint8_t* d_frame = nullptr;
+    CUDA_CHECK(cudaMalloc(&d_frame, size_t(W) * H * 3));
+
+    // Pinned (page-locked) host buffer for the network output. Pinned memory
+    // lets the GPU DMA engine copy directly, which is faster than pageable memory.
+    float* h_output = nullptr;
+    CUDA_CHECK(cudaMallocHost(&h_output, sizeof(float) * det.output_count()));
+
+    // CUDA events mark points in the GPU stream; elapsed time between two
+    // events = GPU time of the work in between. CPU timers can't measure
+    // async GPU work correctly, because the CPU returns before the GPU finishes.
+    cudaEvent_t ev[5];
+    for (auto& e : ev) CUDA_CHECK(cudaEventCreate(&e));
+
+    const LetterboxInfo lb = compute_letterbox(W, H, det.input_w(), det.input_h());
+    PostprocessConfig pp_cfg;
+    pp_cfg.conf_threshold = args.conf;
+
+    StageStats stats({"decode", "h2d", "preprocess", "inference", "d2h", "postprocess",
+                      "draw_write", "end_to_end"});
+
+    // ---- Main loop ---------------------------------------------------------
+    cv::Mat frame;
+    int frame_idx = 0, measured = 0;
+    double wall_start = 0;
+    size_t total_dets = 0;
+
+    while (args.max_frames < 0 || frame_idx < args.max_frames) {
+        if (frame_idx == args.warmup) wall_start = now_ms();
+        const double t0 = now_ms();
+
+        // [1] decode: compressed video -> BGR pixels in CPU memory (FFmpeg, CPU)
+        if (!cap.read(frame)) break;
+        const double t1 = now_ms();
+        if (!frame.isContinuous()) frame = frame.clone();
+
+        // [2..5] GPU section, all enqueued on one stream, in order.
+        CUDA_CHECK(cudaEventRecord(ev[0], stream));
+        // [2] H2D: frame.data is pageable memory -> this copy is effectively synchronous.
+        CUDA_CHECK(cudaMemcpyAsync(d_frame, frame.data, size_t(W) * H * 3, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaEventRecord(ev[1], stream));
+        // [3] preprocess: one fused kernel writes straight into the TRT input buffer.
+        preprocess_gpu(d_frame, W, H, det.input_device(), det.input_w(), det.input_h(), lb, stream);
+        CUDA_CHECK(cudaEventRecord(ev[2], stream));
+        // [4] inference
+        det.infer_async(stream);
+        CUDA_CHECK(cudaEventRecord(ev[3], stream));
+        // [5] D2H: 84 x 8400 floats = ~2.8 MB back to the CPU
+        CUDA_CHECK(cudaMemcpyAsync(h_output, det.output_device(), sizeof(float) * det.output_count(),
+                                   cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaEventRecord(ev[4], stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));  // CPU waits for the GPU here
+
+        // [6] postprocess on CPU
+        const double t2 = now_ms();
+        std::vector<Detection> dets = postprocess_yolo(h_output, num_classes, det.num_anchors(), lb,
+                                                       W, H, pp_cfg);
+        const double t3 = now_ms();
+
+        // [7] draw + encode output video (optional; it is an "output sink" cost)
+        if (writer.isOpened()) {
+            draw(frame, dets);
+            writer.write(frame);
+        }
+        const double t4 = now_ms();
+
+        if (frame_idx >= args.warmup) {  // first frames are slow (CUDA lazy init, caches)
+            float g[4];
+            for (int k = 0; k < 4; ++k) CUDA_CHECK(cudaEventElapsedTime(&g[k], ev[k], ev[k + 1]));
+            stats.add("decode", t1 - t0);
+            stats.add("h2d", g[0]);
+            stats.add("preprocess", g[1]);
+            stats.add("inference", g[2]);
+            stats.add("d2h", g[3]);
+            stats.add("postprocess", t3 - t2);
+            stats.add("draw_write", t4 - t3);
+            stats.add("end_to_end", t4 - t0);
+            ++measured;
+            total_dets += dets.size();
+        }
+        ++frame_idx;
+    }
+    const double wall_s = (now_ms() - wall_start) / 1000.0;
+
+    if (measured == 0) {
+        std::fprintf(stderr, "no frames measured (video shorter than --warmup %d?)\n", args.warmup);
+        return 1;
+    }
+    stats.print(measured, wall_s);
+    std::printf("avg detections/frame: %.1f\n", double(total_dets) / measured);
+    stats.write_csv(args.csv);
+    std::printf("per-frame timings written to %s\n", args.csv.c_str());
+
+    for (auto& e : ev) cudaEventDestroy(e);
+    cudaFreeHost(h_output);
+    cudaFree(d_frame);
+    cudaStreamDestroy(stream);
+    return 0;
+}
