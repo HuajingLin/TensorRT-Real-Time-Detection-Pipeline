@@ -39,6 +39,21 @@ add_executable(det_pipeline
 target_include_directories(det_pipeline PRIVATE ${TRT_INCLUDE_DIR} ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(det_pipeline PRIVATE ${TRT_NVINFER} ${OpenCV_LIBS} CUDA::cudart)
 
+# Stage 2: pipelined version (threads + queues + one CUDA stream per slot)
+find_package(Threads REQUIRED)
+add_executable(det_pipeline_mt
+  src/main_pipelined.cpp
+  src/trt_detector.cpp
+  src/preprocess.cu
+  src/postprocess.cpp)
+target_include_directories(det_pipeline_mt PRIVATE ${TRT_INCLUDE_DIR} ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(det_pipeline_mt PRIVATE ${TRT_NVINFER} ${OpenCV_LIBS} CUDA::cudart Threads::Threads)
+
+# CPU-only unit tests (no GPU needed)
+add_executable(test_queue tests/test_queue.cpp)
+target_include_directories(test_queue PRIVATE src)
+target_link_libraries(test_queue PRIVATE Threads::Threads)
+
 # CPU-only unit test for postprocess (no GPU needed)
 add_executable(test_postprocess tests/test_postprocess.cpp src/postprocess.cpp)
 target_include_directories(test_postprocess PRIVATE src)

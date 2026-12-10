@@ -74,3 +74,25 @@ TrtDetector::~TrtDetector() {
 void TrtDetector::infer_async(cudaStream_t stream) {
     if (!context_->enqueueV3(stream)) throw std::runtime_error("enqueueV3 failed");
 }
+
+// ---- TrtContext -------------------------------------------------------------
+
+TrtContext::TrtContext(ICudaEngine& engine, const std::string& in_name, const std::string& out_name,
+                       size_t in_count, size_t out_count) {
+    context_.reset(engine.createExecutionContext());
+    if (!context_) throw std::runtime_error("failed to create execution context");
+    CUDA_CHECK(cudaMalloc(&d_input_, sizeof(float) * in_count));
+    CUDA_CHECK(cudaMalloc(&d_output_, sizeof(float) * out_count));
+    context_->setTensorAddress(in_name.c_str(), d_input_);
+    context_->setTensorAddress(out_name.c_str(), d_output_);
+}
+
+TrtContext::~TrtContext() {
+    context_.reset();
+    cudaFree(d_input_);
+    cudaFree(d_output_);
+}
+
+void TrtContext::infer_async(cudaStream_t stream) {
+    if (!context_->enqueueV3(stream)) throw std::runtime_error("enqueueV3 failed");
+}

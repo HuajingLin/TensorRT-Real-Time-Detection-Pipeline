@@ -1,0 +1,8 @@
+build/
+*.deb
+*.pt
+*.onnx
+*.engine
+*.mp4
+*.csv
+*.png
