@@ -12,7 +12,7 @@ if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
 endif()
 
 find_package(CUDAToolkit REQUIRED)
-find_package(OpenCV REQUIRED COMPONENTS core imgproc videoio)
+find_package(OpenCV REQUIRED COMPONENTS core imgproc imgcodecs videoio)
 
 # TensorRT: apt packages put headers in /usr/include/x86_64-linux-gnu.
 # For a tarball install, pass -DTENSORRT_ROOT=/path/to/TensorRT-10.x
@@ -25,29 +25,36 @@ if(NOT TRT_INCLUDE_DIR OR NOT TRT_NVINFER OR NOT TRT_ONNXPARSER)
 endif()
 message(STATUS "TensorRT include: ${TRT_INCLUDE_DIR}")
 
-# Engine builder: ONNX -> .engine
-add_executable(build_engine src/build_engine.cpp)
-target_include_directories(build_engine PRIVATE ${TRT_INCLUDE_DIR})
-target_link_libraries(build_engine PRIVATE ${TRT_NVINFER} ${TRT_ONNXPARSER} CUDA::cudart)
+find_package(Threads REQUIRED)
 
-# The pipeline
-add_executable(det_pipeline
-  src/main.cpp
+# Shared code, compiled once and linked into every GPU tool.
+add_library(pipeline_core STATIC
   src/trt_detector.cpp
   src/preprocess.cu
-  src/postprocess.cpp)
-target_include_directories(det_pipeline PRIVATE ${TRT_INCLUDE_DIR} ${OpenCV_INCLUDE_DIRS})
-target_link_libraries(det_pipeline PRIVATE ${TRT_NVINFER} ${OpenCV_LIBS} CUDA::cudart)
+  src/postprocess.cpp
+  src/int8_calibrator.cpp)
+target_include_directories(pipeline_core PUBLIC src ${TRT_INCLUDE_DIR} ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(pipeline_core PUBLIC ${TRT_NVINFER} ${OpenCV_LIBS} CUDA::cudart Threads::Threads)
+# The TensorRT 10 INT8 calibrator API is deprecated (removed in 11): silence the warnings.
+target_compile_options(pipeline_core PUBLIC $<$<COMPILE_LANGUAGE:CXX>:-Wno-deprecated-declarations>)
+
+# Engine builder: ONNX -> .engine (FP32 / FP16 / INT8 with calibration)
+add_executable(build_engine src/build_engine.cpp)
+target_link_libraries(build_engine PRIVATE pipeline_core ${TRT_ONNXPARSER})
+
+# Stage 1: serial pipeline
+add_executable(det_pipeline src/main.cpp)
+target_link_libraries(det_pipeline PRIVATE pipeline_core)
 
 # Stage 2: pipelined version (threads + queues + one CUDA stream per slot)
-find_package(Threads REQUIRED)
-add_executable(det_pipeline_mt
-  src/main_pipelined.cpp
-  src/trt_detector.cpp
-  src/preprocess.cu
-  src/postprocess.cpp)
-target_include_directories(det_pipeline_mt PRIVATE ${TRT_INCLUDE_DIR} ${OpenCV_INCLUDE_DIRS})
-target_link_libraries(det_pipeline_mt PRIVATE ${TRT_NVINFER} ${OpenCV_LIBS} CUDA::cudart Threads::Threads)
+add_executable(det_pipeline_mt src/main_pipelined.cpp)
+target_link_libraries(det_pipeline_mt PRIVATE pipeline_core)
+
+# Stage 3: accuracy evaluation on COCO + engine inspection
+add_executable(eval_coco src/eval_coco.cpp)
+target_link_libraries(eval_coco PRIVATE pipeline_core)
+add_executable(inspect_engine src/inspect_engine.cpp)
+target_link_libraries(inspect_engine PRIVATE pipeline_core)
 
 # CPU-only unit tests (no GPU needed)
 add_executable(test_queue tests/test_queue.cpp)

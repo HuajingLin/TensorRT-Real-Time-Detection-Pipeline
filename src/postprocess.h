@@ -9,6 +9,10 @@ struct PostprocessConfig {
     float conf_threshold = 0.25f;
     float iou_threshold = 0.45f;
     int max_detections = 300;
+    // Keep only the top-K candidates (by score) before NMS. Irrelevant at
+    // conf 0.25 (a few dozen candidates), but essential for mAP evaluation at
+    // conf 0.001, where thousands of anchors pass the threshold.
+    int max_candidates = 3000;
 };
 
 // Raw output layout from Ultralytics YOLOv8 / YOLO11 ONNX export:

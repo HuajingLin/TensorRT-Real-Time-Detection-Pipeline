@@ -1,19 +1,31 @@
 // build_engine.cpp - compile an ONNX model into a TensorRT engine.
 //
-// Usage: build_engine <model.onnx> <out.engine> [--fp16]
+// Usage:
+//   build_engine model.onnx out.engine                      # FP32
+//   build_engine model.onnx out.engine --fp16               # FP16 allowed
+//   build_engine model.onnx out.engine --int8 --calib-list calib_list.txt
+//                [--calib-cache calib.cache] [--calib-max 500]
 //
-// Building is slow (tens of seconds to minutes): TensorRT fuses layers
-// (e.g. Conv+BN+SiLU) and times many kernel implementations ("tactics")
-// on YOUR GPU, keeping the fastest. That is why an engine built on a T4
-// must be rebuilt for a different GPU.
+// --int8 also enables FP16: layers TensorRT cannot (or should not) run in
+// INT8 fall back to FP16 instead of FP32.
+//
+// Building is slow: TensorRT fuses layers (e.g. Conv+BN+SiLU) and times many
+// kernel implementations ("tactics") on YOUR GPU, keeping the fastest. With
+// --int8 it first runs calibration over the images.
+//
+// Engines are built with detailed profiling verbosity, so inspect_engine can
+// show which precision every layer ended up in.
 #include <NvInfer.h>
 #include <NvOnnxParser.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <memory>
 #include <string>
+
+#include "int8_calibrator.h"
 
 using namespace nvinfer1;
 
@@ -25,13 +37,27 @@ class Logger : public ILogger {
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        std::fprintf(stderr, "usage: %s model.onnx out.engine [--fp16]\n", argv[0]);
+        std::fprintf(stderr,
+                     "usage: %s model.onnx out.engine [--fp16] [--int8 --calib-list F "
+                     "[--calib-cache F] [--calib-max N]]\n", argv[0]);
         return 1;
     }
-    std::string onnx_path = argv[1], engine_path = argv[2];
-    bool fp16 = false;
-    for (int i = 3; i < argc; ++i)
-        if (std::strcmp(argv[i], "--fp16") == 0) fp16 = true;
+    std::string onnx_path = argv[1], engine_path = argv[2], calib_list, calib_cache;
+    bool fp16 = false, int8 = false;
+    int calib_max = 500;
+    for (int i = 3; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--fp16") fp16 = true;
+        else if (a == "--int8") int8 = true;
+        else if (a == "--calib-list" && i + 1 < argc) calib_list = argv[++i];
+        else if (a == "--calib-cache" && i + 1 < argc) calib_cache = argv[++i];
+        else if (a == "--calib-max" && i + 1 < argc) calib_max = std::atoi(argv[++i]);
+        else { std::fprintf(stderr, "unknown or incomplete arg %s\n", a.c_str()); return 1; }
+    }
+    if (int8 && calib_list.empty() && calib_cache.empty()) {
+        std::fprintf(stderr, "--int8 needs --calib-list (or an existing --calib-cache)\n");
+        return 1;
+    }
 
     Logger logger;
     std::unique_ptr<IBuilder> builder(createInferBuilder(logger));
@@ -46,13 +72,22 @@ int main(int argc, char** argv) {
 
     std::unique_ptr<IBuilderConfig> config(builder->createBuilderConfig());
     config->setMemoryPoolLimit(MemoryPoolType::kWORKSPACE, 1ULL << 30);  // 1 GiB scratch
-    if (fp16) {
-        if (!builder->platformHasFastFp16()) std::fprintf(stderr, "warning: no fast FP16 on this GPU\n");
-        config->setFlag(BuilderFlag::kFP16);  // allow FP16 kernels; TRT picks per layer
-    }
-    // INT8 comes in stage 3: it needs a calibrator that feeds real images.
+    config->setProfilingVerbosity(ProfilingVerbosity::kDETAILED);       // per-layer info for inspect_engine
 
-    std::printf("building %s engine (this can take a few minutes)...\n", fp16 ? "FP16" : "FP32");
+    std::unique_ptr<ImageCalibrator> calibrator;
+    if (fp16 || int8) config->setFlag(BuilderFlag::kFP16);  // allow FP16 kernels; TRT picks per layer
+    if (int8) {
+        config->setFlag(BuilderFlag::kINT8);
+        Dims in = network->getInput(0)->getDimensions();  // [1, 3, H, W]
+        auto images = calib_list.empty() ? std::vector<std::string>{} : read_list(calib_list, calib_max);
+        std::printf("INT8 calibration: %zu images from %s\n", images.size(), calib_list.c_str());
+        calibrator = std::make_unique<ImageCalibrator>(images, static_cast<int>(in.d[3]),
+                                                       static_cast<int>(in.d[2]), calib_cache);
+        config->setInt8Calibrator(calibrator.get());
+    }
+
+    const char* mode = int8 ? "INT8 (+FP16 fallback)" : fp16 ? "FP16" : "FP32";
+    std::printf("building %s engine (this can take a few minutes)...\n", mode);
     std::unique_ptr<IHostMemory> plan(builder->buildSerializedNetwork(*network, *config));
     if (!plan) {
         std::fprintf(stderr, "engine build failed\n");

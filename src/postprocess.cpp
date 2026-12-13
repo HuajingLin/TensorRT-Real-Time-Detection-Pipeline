@@ -24,24 +24,36 @@ float iou(const Detection& a, const Detection& b) {
     return uni > 0.f ? inter / uni : 0.f;
 }
 
-// Greedy NMS: sort by score, keep the best box, drop boxes of the SAME class
-// that overlap it more than iou_threshold, repeat. O(N^2) in the worst case,
-// but N is small after the confidence filter (usually < 200).
+// Class-aware greedy NMS.
+// Boxes of different classes never suppress each other, so we split the
+// candidates by class and run greedy NMS inside each class:
+//   sort by score -> keep the best box -> drop boxes overlapping it by more
+//   than iou_threshold -> repeat.
+// Per-class buckets make the O(N^2) worst case much smaller than one global
+// list (N^2 summed over classes instead of N_total^2).
 std::vector<Detection> nms(std::vector<Detection> dets, float iou_threshold, int max_keep) {
-    std::sort(dets.begin(), dets.end(),
-              [](const Detection& a, const Detection& b) { return a.score > b.score; });
+    auto by_score = [](const Detection& a, const Detection& b) { return a.score > b.score; };
+    std::sort(dets.begin(), dets.end(), by_score);
+    // stable_sort by class keeps the score order inside each class.
+    std::stable_sort(dets.begin(), dets.end(),
+                     [](const Detection& a, const Detection& b) { return a.class_id < b.class_id; });
+
     std::vector<Detection> keep;
     std::vector<bool> removed(dets.size(), false);
-    for (size_t i = 0; i < dets.size() && static_cast<int>(keep.size()) < max_keep; ++i) {
-        if (removed[i]) continue;
-        keep.push_back(dets[i]);
-        for (size_t j = i + 1; j < dets.size(); ++j) {
-            if (!removed[j] && dets[j].class_id == dets[i].class_id &&
-                iou(dets[i], dets[j]) > iou_threshold) {
-                removed[j] = true;
-            }
+    size_t begin = 0;
+    while (begin < dets.size()) {
+        size_t end = begin;
+        while (end < dets.size() && dets[end].class_id == dets[begin].class_id) ++end;
+        for (size_t i = begin; i < end; ++i) {           // one class: [begin, end)
+            if (removed[i]) continue;
+            keep.push_back(dets[i]);
+            for (size_t j = i + 1; j < end; ++j)
+                if (!removed[j] && iou(dets[i], dets[j]) > iou_threshold) removed[j] = true;
         }
+        begin = end;
     }
+    std::sort(keep.begin(), keep.end(), by_score);
+    if (static_cast<int>(keep.size()) > max_keep) keep.resize(max_keep);
     return keep;
 }
 
@@ -80,6 +92,13 @@ std::vector<Detection> postprocess_yolo(const float* output, int num_classes, in
         candidates.push_back(d);
     }
 
-    // Step 3: remove duplicate boxes for the same object.
+    // Step 3: cap the number of candidates (matters only at very low conf).
+    if (static_cast<int>(candidates.size()) > cfg.max_candidates) {
+        std::nth_element(candidates.begin(), candidates.begin() + cfg.max_candidates, candidates.end(),
+                         [](const Detection& a, const Detection& b) { return a.score > b.score; });
+        candidates.resize(cfg.max_candidates);
+    }
+
+    // Step 4: remove duplicate boxes for the same object.
     return nms(std::move(candidates), cfg.iou_threshold, cfg.max_detections);
 }
