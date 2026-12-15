@@ -24,6 +24,10 @@ std::vector<Detection> postprocess_yolo(const float* output, int num_classes, in
                                         const LetterboxInfo& lb, int orig_w, int orig_h,
                                         const PostprocessConfig& cfg);
 
+// Last CPU step shared by the CPU and GPU paths: cap the candidate list at
+// cfg.max_candidates (highest scores kept), then class-aware NMS.
+std::vector<Detection> finalize_candidates(std::vector<Detection> candidates, const PostprocessConfig& cfg);
+
 // Exposed for unit tests.
 float iou(const Detection& a, const Detection& b);
 std::vector<Detection> nms(std::vector<Detection> dets, float iou_threshold, int max_keep);

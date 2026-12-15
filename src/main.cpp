@@ -10,12 +10,16 @@
 // Usage:
 //   det_pipeline --engine yolo11n_fp16.engine --input video.mp4
 //                [--output out.mp4] [--csv timings.csv]
-//                [--max-frames N] [--warmup 30] [--conf 0.25]
+//                [--max-frames N] [--warmup 30] [--conf 0.25] [--gpu-post]
+//
+//   --gpu-post (Stage 4a): decode + confidence filter on the GPU, copy back only
+//              the surviving boxes, NMS on the CPU. Default: everything on the CPU.
 #include <cuda_runtime.h>
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
 #include <opencv2/videoio.hpp>
@@ -24,6 +28,7 @@
 
 #include "common.h"
 #include "draw.h"
+#include "gpu_postprocess.h"
 #include "postprocess.h"
 #include "preprocess.h"
 #include "stage_timer.h"
@@ -33,6 +38,7 @@ struct Args {
     std::string engine, input, output, csv = "timings.csv";
     int max_frames = -1, warmup = 30;
     float conf = 0.25f;
+    bool gpu_post = false;
 };
 
 static Args parse_args(int argc, char** argv) {
@@ -50,11 +56,12 @@ static Args parse_args(int argc, char** argv) {
         else if (k == "--max-frames") a.max_frames = std::atoi(next().c_str());
         else if (k == "--warmup") a.warmup = std::atoi(next().c_str());
         else if (k == "--conf") a.conf = static_cast<float>(std::atof(next().c_str()));
+        else if (k == "--gpu-post") a.gpu_post = true;
         else { std::fprintf(stderr, "unknown arg %s\n", k.c_str()); std::exit(1); }
     }
     if (a.engine.empty() || a.input.empty()) {
         std::fprintf(stderr, "usage: %s --engine E --input VIDEO [--output OUT.mp4] [--csv F] "
-                             "[--max-frames N] [--warmup N] [--conf C]\n", argv[0]);
+                             "[--max-frames N] [--warmup N] [--conf C] [--gpu-post]\n", argv[0]);
         std::exit(1);
     }
     return a;
@@ -95,14 +102,23 @@ int main(int argc, char** argv) {
     // CUDA events mark points in the GPU stream; elapsed time between two
     // events = GPU time of the work in between. CPU timers can't measure
     // async GPU work correctly, because the CPU returns before the GPU finishes.
-    cudaEvent_t ev[5];
+    cudaEvent_t ev[6];
     for (auto& e : ev) CUDA_CHECK(cudaEventCreate(&e));
 
     const LetterboxInfo lb = compute_letterbox(W, H, det.input_w(), det.input_h());
     PostprocessConfig pp_cfg;
     pp_cfg.conf_threshold = args.conf;
 
-    StageStats stats({"decode", "h2d", "preprocess", "inference", "d2h", "postprocess",
+    // Stage 4a: GPU filter. Capacity 1024 is far above what conf 0.25 produces.
+    std::unique_ptr<GpuPostprocessor> gpu_post;
+    if (args.gpu_post) {
+        gpu_post = std::make_unique<GpuPostprocessor>(num_classes, det.num_anchors(), 1024);
+        std::printf("postprocess: GPU filter + CPU NMS, copying %.1f KB per frame (was %.1f KB)\n",
+                    gpu_post->copy_bytes() / 1024.0, sizeof(float) * det.output_count() / 1024.0);
+    }
+    int overflow_frames = 0;
+
+    StageStats stats({"decode", "h2d", "preprocess", "inference", "gpu_filter", "d2h", "postprocess",
                       "draw_write", "end_to_end"});
 
     // ---- Main loop ---------------------------------------------------------
@@ -131,16 +147,27 @@ int main(int argc, char** argv) {
         // [4] inference
         det.infer_async(stream);
         CUDA_CHECK(cudaEventRecord(ev[3], stream));
-        // [5] D2H: 84 x 8400 floats = ~2.8 MB back to the CPU
-        CUDA_CHECK(cudaMemcpyAsync(h_output, det.output_device(), sizeof(float) * det.output_count(),
-                                   cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(cudaEventRecord(ev[4], stream));
+        if (gpu_post) {
+            // [5a] GPU filter (ev3 -> ev4), [5b] D2H of the compact list (ev4 -> ev5)
+            gpu_post->enqueue(det.output_device(), lb, W, H, pp_cfg.conf_threshold, stream, ev[4]);
+        } else {
+            CUDA_CHECK(cudaEventRecord(ev[4], stream));  // no GPU filter: zero-length stage
+            // [5] D2H: 84 x 8400 floats = ~2.8 MB back to the CPU
+            CUDA_CHECK(cudaMemcpyAsync(h_output, det.output_device(), sizeof(float) * det.output_count(),
+                                       cudaMemcpyDeviceToHost, stream));
+        }
+        CUDA_CHECK(cudaEventRecord(ev[5], stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));  // CPU waits for the GPU here
 
-        // [6] postprocess on CPU
+        // [6] postprocess on CPU: full decode + NMS, or (GPU path) only NMS
         const double t2 = now_ms();
-        std::vector<Detection> dets = postprocess_yolo(h_output, num_classes, det.num_anchors(), lb,
-                                                       W, H, pp_cfg);
+        std::vector<Detection> dets;
+        if (gpu_post) {
+            dets = gpu_post->finish(pp_cfg);
+            if (gpu_post->last_overflowed()) ++overflow_frames;
+        } else {
+            dets = postprocess_yolo(h_output, num_classes, det.num_anchors(), lb, W, H, pp_cfg);
+        }
         const double t3 = now_ms();
 
         // [7] draw + encode output video (optional; it is an "output sink" cost)
@@ -151,13 +178,14 @@ int main(int argc, char** argv) {
         const double t4 = now_ms();
 
         if (frame_idx >= args.warmup) {  // first frames are slow (CUDA lazy init, caches)
-            float g[4];
-            for (int k = 0; k < 4; ++k) CUDA_CHECK(cudaEventElapsedTime(&g[k], ev[k], ev[k + 1]));
+            float g[5];
+            for (int k = 0; k < 5; ++k) CUDA_CHECK(cudaEventElapsedTime(&g[k], ev[k], ev[k + 1]));
             stats.add("decode", t1 - t0);
             stats.add("h2d", g[0]);
             stats.add("preprocess", g[1]);
             stats.add("inference", g[2]);
-            stats.add("d2h", g[3]);
+            if (gpu_post) stats.add("gpu_filter", g[3]);
+            stats.add("d2h", g[4]);
             stats.add("postprocess", t3 - t2);
             stats.add("draw_write", t4 - t3);
             stats.add("end_to_end", t4 - t0);
@@ -174,6 +202,7 @@ int main(int argc, char** argv) {
     }
     stats.print(measured, wall_s);
     std::printf("avg detections/frame: %.1f\n", double(total_dets) / measured);
+    if (overflow_frames) std::printf("warning: GPU list overflowed on %d frames\n", overflow_frames);
     stats.write_csv(args.csv);
     std::printf("per-frame timings written to %s\n", args.csv.c_str());
 

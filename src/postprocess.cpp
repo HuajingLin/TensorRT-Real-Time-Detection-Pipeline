@@ -92,13 +92,17 @@ std::vector<Detection> postprocess_yolo(const float* output, int num_classes, in
         candidates.push_back(d);
     }
 
-    // Step 3: cap the number of candidates (matters only at very low conf).
+    // Steps 3-4: cap the candidates, then NMS (shared with the GPU path).
+    return finalize_candidates(std::move(candidates), cfg);
+}
+
+std::vector<Detection> finalize_candidates(std::vector<Detection> candidates, const PostprocessConfig& cfg) {
+    // Cap the number of candidates (matters only at very low conf).
     if (static_cast<int>(candidates.size()) > cfg.max_candidates) {
         std::nth_element(candidates.begin(), candidates.begin() + cfg.max_candidates, candidates.end(),
                          [](const Detection& a, const Detection& b) { return a.score > b.score; });
         candidates.resize(cfg.max_candidates);
     }
-
-    // Step 4: remove duplicate boxes for the same object.
+    // Remove duplicate boxes for the same object.
     return nms(std::move(candidates), cfg.iou_threshold, cfg.max_detections);
 }

@@ -2,7 +2,10 @@
 // detections in COCO results format, for scoring with pycocotools.
 //
 // Usage: eval_coco --engine E --list eval_list.txt --out dets.json
-//                  [--conf 0.001] [--iou 0.7] [--max-det 300] [--limit N]
+//                  [--conf 0.001] [--iou 0.7] [--max-det 300] [--limit N] [--gpu-post]
+//
+// --gpu-post runs the Stage 4a GPU filter. Its mAP must match the CPU path:
+// that is how we verify the GPU code on 4500 real images.
 //
 // Why conf 0.001 and not 0.25: mAP averages precision over ALL recall levels.
 // It needs low-score detections too, to trace the whole precision-recall
@@ -12,6 +15,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <opencv2/core.hpp>
 #include <opencv2/imgcodecs.hpp>
 #include <string>
@@ -19,6 +23,7 @@
 
 #include "coco_ids.h"
 #include "common.h"
+#include "gpu_postprocess.h"
 #include "int8_calibrator.h"  // read_list
 #include "postprocess.h"
 #include "preprocess.h"
@@ -39,6 +44,7 @@ int main(int argc, char** argv) {
     cfg.iou_threshold = 0.7f;
     cfg.max_detections = 300;
     int limit = -1;
+    bool use_gpu_post = false;
     for (int i = 1; i < argc; ++i) {
         std::string k = argv[i];
         auto next = [&]() -> std::string {
@@ -52,6 +58,7 @@ int main(int argc, char** argv) {
         else if (k == "--iou") cfg.iou_threshold = static_cast<float>(std::atof(next().c_str()));
         else if (k == "--max-det") cfg.max_detections = std::atoi(next().c_str());
         else if (k == "--limit") limit = std::atoi(next().c_str());
+        else if (k == "--gpu-post") use_gpu_post = true;
         else { std::fprintf(stderr, "unknown arg %s\n", k.c_str()); return 1; }
     }
     if (engine_path.empty() || list_path.empty()) {
@@ -73,6 +80,10 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMallocHost(&h_output, sizeof(float) * det.output_count()));
     uint8_t* d_image = nullptr;
     size_t d_image_bytes = 0;
+    // Capacity = all 8400 anchors: at conf 0.001 thousands of anchors survive.
+    std::unique_ptr<GpuPostprocessor> gpu_post;
+    if (use_gpu_post) gpu_post = std::make_unique<GpuPostprocessor>(num_classes, det.num_anchors());
+    std::printf("postprocess: %s\n", use_gpu_post ? "GPU filter + CPU NMS" : "CPU");
     cudaEvent_t e0, e1;
     CUDA_CHECK(cudaEventCreate(&e0));
     CUDA_CHECK(cudaEventCreate(&e1));
@@ -102,14 +113,18 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaEventRecord(e0, stream));
         det.infer_async(stream);
         CUDA_CHECK(cudaEventRecord(e1, stream));
-        CUDA_CHECK(cudaMemcpyAsync(h_output, det.output_device(), sizeof(float) * det.output_count(),
-                                   cudaMemcpyDeviceToHost, stream));
+        if (gpu_post)
+            gpu_post->enqueue(det.output_device(), lb, img.cols, img.rows, cfg.conf_threshold, stream);
+        else
+            CUDA_CHECK(cudaMemcpyAsync(h_output, det.output_device(), sizeof(float) * det.output_count(),
+                                       cudaMemcpyDeviceToHost, stream));
         CUDA_CHECK(cudaStreamSynchronize(stream));
         float ms = 0;
         CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
         if (done >= 10) infer_ms_total += ms;  // skip warm-up
 
-        auto dets = postprocess_yolo(h_output, num_classes, det.num_anchors(), lb, img.cols, img.rows, cfg);
+        auto dets = gpu_post ? gpu_post->finish(cfg)
+                             : postprocess_yolo(h_output, num_classes, det.num_anchors(), lb, img.cols, img.rows, cfg);
         const long image_id = image_id_from_path(path);
         for (const auto& d : dets) {
             // COCO bbox format is [x, y, width, height] in original pixels.

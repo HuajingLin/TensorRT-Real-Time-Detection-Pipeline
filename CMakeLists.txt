@@ -32,6 +32,7 @@ add_library(pipeline_core STATIC
   src/trt_detector.cpp
   src/preprocess.cu
   src/postprocess.cpp
+  src/gpu_postprocess.cu
   src/int8_calibrator.cpp)
 target_include_directories(pipeline_core PUBLIC src ${TRT_INCLUDE_DIR} ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(pipeline_core PUBLIC ${TRT_NVINFER} ${OpenCV_LIBS} CUDA::cudart Threads::Threads)
@@ -55,6 +56,10 @@ add_executable(eval_coco src/eval_coco.cpp)
 target_link_libraries(eval_coco PRIVATE pipeline_core)
 add_executable(inspect_engine src/inspect_engine.cpp)
 target_link_libraries(inspect_engine PRIVATE pipeline_core)
+
+# Stage 4a: GPU postprocess must match the CPU path (needs a GPU to run)
+add_executable(test_gpu_postprocess tests/test_gpu_postprocess.cu)
+target_link_libraries(test_gpu_postprocess PRIVATE pipeline_core)
 
 # CPU-only unit tests (no GPU needed)
 add_executable(test_queue tests/test_queue.cpp)

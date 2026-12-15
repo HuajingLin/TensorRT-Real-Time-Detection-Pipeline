@@ -9,9 +9,11 @@
 // buffers, CUDA stream, TensorRT context). N slots = at most N frames in flight.
 //
 // Usage: det_pipeline_mt --engine E --input VIDEO [--slots 4] [--output OUT.mp4]
-//        [--csv F] [--timeline F] [--max-frames N] [--warmup 30] [--conf C] [--pace]
+//        [--csv F] [--timeline F] [--max-frames N] [--warmup 30] [--conf C] [--pace] [--gpu-post]
 //   --pace  read frames at the video's own FPS, like a live camera, instead of
 //           as fast as possible. Use it to measure latency under realistic load.
+//   --gpu-post  Stage 4a: confidence filter on the GPU, copy back only survivors.
+//           In the stats, "d2h" then means GPU filter + the small copy.
 #include <cuda_runtime.h>
 
 #include <atomic>
@@ -28,6 +30,7 @@
 #include "blocking_queue.h"
 #include "common.h"
 #include "draw.h"
+#include "gpu_postprocess.h"
 #include "postprocess.h"
 #include "preprocess.h"
 #include "stage_timer.h"
@@ -38,6 +41,7 @@ struct Args {
     int slots = 4, max_frames = -1, warmup = 30;
     float conf = 0.25f;
     bool pace = false;
+    bool gpu_post = false;
 };
 
 static Args parse_args(int argc, char** argv) {
@@ -58,11 +62,12 @@ static Args parse_args(int argc, char** argv) {
         else if (k == "--warmup") a.warmup = std::atoi(next().c_str());
         else if (k == "--conf") a.conf = static_cast<float>(std::atof(next().c_str()));
         else if (k == "--pace") a.pace = true;
+        else if (k == "--gpu-post") a.gpu_post = true;
         else { std::fprintf(stderr, "unknown arg %s\n", k.c_str()); std::exit(1); }
     }
     if (a.engine.empty() || a.input.empty() || a.slots < 1) {
         std::fprintf(stderr, "usage: %s --engine E --input VIDEO [--slots N] [--output OUT.mp4] "
-                             "[--csv F] [--timeline F] [--max-frames N] [--warmup N] [--conf C] [--pace]\n",
+                             "[--csv F] [--timeline F] [--max-frames N] [--warmup N] [--conf C] [--pace] [--gpu-post]\n",
                      argv[0]);
         std::exit(1);
     }
@@ -79,6 +84,7 @@ struct FrameSlot {
     cudaStream_t stream = nullptr;
     cudaEvent_t ev[5] = {};       // before h2d, after h2d, after preprocess, after inference, after d2h
     std::unique_ptr<TrtContext> trt;
+    std::unique_ptr<GpuPostprocessor> gpu_post;  // only with --gpu-post
     cv::Mat frame;                // header over h_frame (no copy)
 
     // per-frame data, filled as the frame moves through the stages
@@ -120,6 +126,7 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaStreamCreateWithFlags(&s->stream, cudaStreamNonBlocking));
         for (auto& e : s->ev) CUDA_CHECK(cudaEventCreate(&e));
         s->trt = det.create_context();
+        if (args.gpu_post) s->gpu_post = std::make_unique<GpuPostprocessor>(num_classes, det.num_anchors(), 1024);
         slots.push_back(std::move(s));
     }
 
@@ -188,8 +195,11 @@ int main(int argc, char** argv) {
             CUDA_CHECK(cudaEventRecord(s->ev[2], s->stream));
             s->trt->infer_async(s->stream);
             CUDA_CHECK(cudaEventRecord(s->ev[3], s->stream));
-            CUDA_CHECK(cudaMemcpyAsync(s->h_output, s->trt->output_device(), sizeof(float) * det.output_count(),
-                                       cudaMemcpyDeviceToHost, s->stream));
+            if (s->gpu_post)  // filter on the GPU, copy back ~25 KB instead of 2.8 MB
+                s->gpu_post->enqueue(s->trt->output_device(), lb, W, H, pp_cfg.conf_threshold, s->stream);
+            else
+                CUDA_CHECK(cudaMemcpyAsync(s->h_output, s->trt->output_device(), sizeof(float) * det.output_count(),
+                                           cudaMemcpyDeviceToHost, s->stream));
             CUDA_CHECK(cudaEventRecord(s->ev[4], s->stream));
             post_q.push(s);  // hand over immediately; the GPU is still working
         }
@@ -202,7 +212,8 @@ int main(int argc, char** argv) {
         while (post_q.pop(s)) {
             CUDA_CHECK(cudaEventSynchronize(s->ev[4]));  // block until this frame's d2h is done
             s->t_post_start = now_ms();
-            s->dets = postprocess_yolo(s->h_output, num_classes, det.num_anchors(), lb, W, H, pp_cfg);
+            s->dets = s->gpu_post ? s->gpu_post->finish(pp_cfg)
+                                  : postprocess_yolo(s->h_output, num_classes, det.num_anchors(), lb, W, H, pp_cfg);
             s->t_post_end = now_ms();
             sink_q.push(s);
         }
@@ -281,6 +292,7 @@ int main(int argc, char** argv) {
 
     for (auto& sl : slots) {
         sl->trt.reset();
+        sl->gpu_post.reset();
         for (auto& e : sl->ev) cudaEventDestroy(e);
         cudaStreamDestroy(sl->stream);
         cudaFreeHost(sl->h_frame);
