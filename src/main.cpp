@@ -12,6 +12,8 @@
 //                [--output out.mp4] [--csv timings.csv]
 //                [--max-frames N] [--warmup 30] [--conf 0.25] [--gpu-post]
 //
+//   --nvdec    (Stage 4b): hardware decode with NVDEC straight into GPU memory
+//              (NV12), fused NV12->RGB preprocess, no h2d copy of the frame.
 //   --gpu-post (Stage 4a): decode + confidence filter on the GPU, copy back only
 //              the surviving boxes, NMS on the CPU. Default: everything on the CPU.
 #include <cuda_runtime.h>
@@ -28,6 +30,9 @@
 
 #include "common.h"
 #include "draw.h"
+#ifdef HAVE_NVDEC
+#include "nvdec_reader.h"
+#endif
 #include "gpu_postprocess.h"
 #include "postprocess.h"
 #include "preprocess.h"
@@ -39,6 +44,7 @@ struct Args {
     int max_frames = -1, warmup = 30;
     float conf = 0.25f;
     bool gpu_post = false;
+    bool nvdec = false;
 };
 
 static Args parse_args(int argc, char** argv) {
@@ -57,11 +63,19 @@ static Args parse_args(int argc, char** argv) {
         else if (k == "--warmup") a.warmup = std::atoi(next().c_str());
         else if (k == "--conf") a.conf = static_cast<float>(std::atof(next().c_str()));
         else if (k == "--gpu-post") a.gpu_post = true;
+        else if (k == "--nvdec") a.nvdec = true;
         else { std::fprintf(stderr, "unknown arg %s\n", k.c_str()); std::exit(1); }
+    }
+#ifndef HAVE_NVDEC
+    if (a.nvdec) { std::fprintf(stderr, "--nvdec: built without FFmpeg dev libraries (see setup_colab.sh)\n"); std::exit(1); }
+#endif
+    if (a.nvdec && !a.output.empty()) {
+        std::fprintf(stderr, "--output is not supported with --nvdec yet (frames live on the GPU)\n");
+        std::exit(1);
     }
     if (a.engine.empty() || a.input.empty()) {
         std::fprintf(stderr, "usage: %s --engine E --input VIDEO [--output OUT.mp4] [--csv F] "
-                             "[--max-frames N] [--warmup N] [--conf C] [--gpu-post]\n", argv[0]);
+                             "[--max-frames N] [--warmup N] [--conf C] [--gpu-post] [--nvdec]\n", argv[0]);
         std::exit(1);
     }
     return a;
@@ -74,11 +88,25 @@ int main(int argc, char** argv) {
     TrtDetector det(args.engine);
     const int num_classes = det.num_channels_out() - 4;
 
-    cv::VideoCapture cap(args.input);  // works for files and rtsp:// URLs
-    if (!cap.isOpened()) { std::fprintf(stderr, "cannot open %s\n", args.input.c_str()); return 1; }
-    const int W = static_cast<int>(cap.get(cv::CAP_PROP_FRAME_WIDTH));
-    const int H = static_cast<int>(cap.get(cv::CAP_PROP_FRAME_HEIGHT));
-    const double src_fps = cap.get(cv::CAP_PROP_FPS);
+    // Frame source: OpenCV (CPU decode) or NVDEC (GPU decode). Both accept files and rtsp:// URLs.
+    cv::VideoCapture cap;
+#ifdef HAVE_NVDEC
+    std::unique_ptr<NvdecReader> nvdec;
+    GpuFrame gframe;  // current decoded frame (GPU memory)
+    if (args.nvdec) nvdec = std::make_unique<NvdecReader>(args.input, 2);
+#endif
+    int W = 0, H = 0;
+    double src_fps = 0;
+    if (!args.nvdec) {
+        cap.open(args.input);
+        if (!cap.isOpened()) { std::fprintf(stderr, "cannot open %s\n", args.input.c_str()); return 1; }
+        W = static_cast<int>(cap.get(cv::CAP_PROP_FRAME_WIDTH));
+        H = static_cast<int>(cap.get(cv::CAP_PROP_FRAME_HEIGHT));
+        src_fps = cap.get(cv::CAP_PROP_FPS);
+    }
+#ifdef HAVE_NVDEC
+    else { W = nvdec->width(); H = nvdec->height(); src_fps = nvdec->fps(); }
+#endif
     std::printf("input %dx%d @ %.1f fps, network %dx%d, %d classes\n", W, H, src_fps,
                 det.input_w(), det.input_h(), num_classes);
 
@@ -131,18 +159,37 @@ int main(int argc, char** argv) {
         if (frame_idx == args.warmup) wall_start = now_ms();
         const double t0 = now_ms();
 
-        // [1] decode: compressed video -> BGR pixels in CPU memory (FFmpeg, CPU)
-        if (!cap.read(frame)) break;
+        // [1] decode: CPU path -> BGR pixels in CPU memory; NVDEC path -> NV12 in GPU memory
+#ifdef HAVE_NVDEC
+        if (nvdec) {
+            if (!nvdec->read(gframe)) break;
+        } else
+#endif
+        {
+            if (!cap.read(frame)) break;
+            if (!frame.isContinuous()) frame = frame.clone();
+        }
         const double t1 = now_ms();
-        if (!frame.isContinuous()) frame = frame.clone();
 
         // [2..5] GPU section, all enqueued on one stream, in order.
         CUDA_CHECK(cudaEventRecord(ev[0], stream));
-        // [2] H2D: frame.data is pageable memory -> this copy is effectively synchronous.
-        CUDA_CHECK(cudaMemcpyAsync(d_frame, frame.data, size_t(W) * H * 3, cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaEventRecord(ev[1], stream));
-        // [3] preprocess: one fused kernel writes straight into the TRT input buffer.
-        preprocess_gpu(d_frame, W, H, det.input_device(), det.input_w(), det.input_h(), lb, stream);
+#ifdef HAVE_NVDEC
+        if (nvdec) {
+            // [2] no h2d: the frame is already on the GPU (zero-length stage)
+            CUDA_CHECK(cudaEventRecord(ev[1], stream));
+            // [3] preprocess straight from the NVDEC surface: NV12 -> RGB + letterbox in one kernel
+            preprocess_nv12_gpu(gframe.y(), gframe.y_pitch(), gframe.uv(), gframe.uv_pitch(), W, H,
+                                gframe.matrix(), gframe.full_range(), det.input_device(), det.input_w(),
+                                det.input_h(), lb, stream);
+        } else
+#endif
+        {
+            // [2] H2D: frame.data is pageable memory -> this copy is effectively synchronous.
+            CUDA_CHECK(cudaMemcpyAsync(d_frame, frame.data, size_t(W) * H * 3, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaEventRecord(ev[1], stream));
+            // [3] preprocess: one fused kernel writes straight into the TRT input buffer.
+            preprocess_gpu(d_frame, W, H, det.input_device(), det.input_w(), det.input_h(), lb, stream);
+        }
         CUDA_CHECK(cudaEventRecord(ev[2], stream));
         // [4] inference
         det.infer_async(stream);

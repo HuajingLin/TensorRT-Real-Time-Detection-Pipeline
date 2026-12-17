@@ -17,3 +17,15 @@
 void preprocess_gpu(const uint8_t* d_src, int src_w, int src_h,
                     float* d_dst, int dst_w, int dst_h,
                     const LetterboxInfo& lb, cudaStream_t stream);
+
+// Stage 4b: same letterbox/normalize/CHW output, but the input is an NV12
+// frame already in GPU memory (from NVDEC). Color conversion YUV -> RGB is
+// fused into the same kernel, so the RGB image never exists as a separate buffer.
+//
+// matrix:     0 = BT.601 (SD video, and what OpenCV/swscale assume when the
+//             stream has no tag), 1 = BT.709 (HD video)
+// full_range: false = Y in 16..235, UV in 16..240 (normal for video)
+void preprocess_nv12_gpu(const uint8_t* d_y, int y_pitch, const uint8_t* d_uv, int uv_pitch,
+                         int src_w, int src_h, int matrix, bool full_range,
+                         float* d_dst, int dst_w, int dst_h,
+                         const LetterboxInfo& lb, cudaStream_t stream);

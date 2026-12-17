@@ -36,6 +36,22 @@ add_library(pipeline_core STATIC
   src/int8_calibrator.cpp)
 target_include_directories(pipeline_core PUBLIC src ${TRT_INCLUDE_DIR} ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(pipeline_core PUBLIC ${TRT_NVINFER} ${OpenCV_LIBS} CUDA::cudart Threads::Threads)
+# Stage 4b: NVDEC decoding through FFmpeg's libraries (optional).
+# Without the FFmpeg dev packages everything still builds; --nvdec then reports
+# that it is unavailable.
+find_package(PkgConfig)
+if(PkgConfig_FOUND)
+  pkg_check_modules(LIBAV IMPORTED_TARGET libavformat libavcodec libavutil)
+endif()
+if(LIBAV_FOUND)
+  message(STATUS "FFmpeg libraries found: NVDEC support enabled")
+  target_sources(pipeline_core PRIVATE src/nvdec_reader.cpp)
+  target_link_libraries(pipeline_core PUBLIC PkgConfig::LIBAV)
+  target_compile_definitions(pipeline_core PUBLIC HAVE_NVDEC=1)
+else()
+  message(STATUS "FFmpeg dev libraries not found: building without NVDEC (--nvdec disabled)")
+endif()
+
 # The TensorRT 10 INT8 calibrator API is deprecated (removed in 11): silence the warnings.
 target_compile_options(pipeline_core PUBLIC $<$<COMPILE_LANGUAGE:CXX>:-Wno-deprecated-declarations>)
 
@@ -56,6 +72,12 @@ add_executable(eval_coco src/eval_coco.cpp)
 target_link_libraries(eval_coco PRIVATE pipeline_core)
 add_executable(inspect_engine src/inspect_engine.cpp)
 target_link_libraries(inspect_engine PRIVATE pipeline_core)
+
+# Stage 4b: CPU decode vs NVDEC decode must give the same network input
+if(LIBAV_FOUND)
+  add_executable(compare_decode src/compare_decode.cpp)
+  target_link_libraries(compare_decode PRIVATE pipeline_core)
+endif()
 
 # Stage 4a: GPU postprocess must match the CPU path (needs a GPU to run)
 add_executable(test_gpu_postprocess tests/test_gpu_postprocess.cu)

@@ -52,6 +52,9 @@ apt-mark hold libnvinfer10 libnvinfer-dev libnvinfer-headers-dev \
 echo "== OpenCV =="
 apt-get install -y -qq libopencv-dev
 
+echo "== FFmpeg dev libraries (Stage 4b: NVDEC decoding) =="
+apt-get install -y -qq libavformat-dev libavcodec-dev libavutil-dev pkg-config
+
 echo "== done =="
 ls /usr/include/x86_64-linux-gnu/NvInfer.h
 grep -m1 'define NV_TENSORRT_MAJOR' /usr/include/x86_64-linux-gnu/NvInferVersion.h || true

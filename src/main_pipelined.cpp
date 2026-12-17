@@ -12,6 +12,10 @@
 //        [--csv F] [--timeline F] [--max-frames N] [--warmup 30] [--conf C] [--pace] [--gpu-post]
 //   --pace  read frames at the video's own FPS, like a live camera, instead of
 //           as fast as possible. Use it to measure latency under realistic load.
+//   --nvdec     Stage 4b: NVDEC hardware decode into GPU memory, NV12 preprocess,
+//           no pinned frame buffer and no h2d copy. (No --output in this mode.)
+//   --blocking-sync  the post thread SLEEPS while waiting for the GPU instead of
+//           spinning on a CPU core (cudaEventBlockingSync on the "frame done" event).
 //   --gpu-post  Stage 4a: confidence filter on the GPU, copy back only survivors.
 //           In the stats, "d2h" then means GPU filter + the small copy.
 #include <cuda_runtime.h>
@@ -30,6 +34,9 @@
 #include "blocking_queue.h"
 #include "common.h"
 #include "draw.h"
+#ifdef HAVE_NVDEC
+#include "nvdec_reader.h"
+#endif
 #include "gpu_postprocess.h"
 #include "postprocess.h"
 #include "preprocess.h"
@@ -42,6 +49,8 @@ struct Args {
     float conf = 0.25f;
     bool pace = false;
     bool gpu_post = false;
+    bool nvdec = false;
+    bool blocking_sync = false;
 };
 
 static Args parse_args(int argc, char** argv) {
@@ -63,11 +72,20 @@ static Args parse_args(int argc, char** argv) {
         else if (k == "--conf") a.conf = static_cast<float>(std::atof(next().c_str()));
         else if (k == "--pace") a.pace = true;
         else if (k == "--gpu-post") a.gpu_post = true;
+        else if (k == "--nvdec") a.nvdec = true;
+        else if (k == "--blocking-sync") a.blocking_sync = true;
         else { std::fprintf(stderr, "unknown arg %s\n", k.c_str()); std::exit(1); }
+    }
+#ifndef HAVE_NVDEC
+    if (a.nvdec) { std::fprintf(stderr, "--nvdec: built without FFmpeg dev libraries (see setup_colab.sh)\n"); std::exit(1); }
+#endif
+    if (a.nvdec && !a.output.empty()) {
+        std::fprintf(stderr, "--output is not supported with --nvdec yet (frames live on the GPU)\n");
+        std::exit(1);
     }
     if (a.engine.empty() || a.input.empty() || a.slots < 1) {
         std::fprintf(stderr, "usage: %s --engine E --input VIDEO [--slots N] [--output OUT.mp4] "
-                             "[--csv F] [--timeline F] [--max-frames N] [--warmup N] [--conf C] [--pace] [--gpu-post]\n",
+                             "[--csv F] [--timeline F] [--max-frames N] [--warmup N] [--conf C] [--pace] [--gpu-post] [--nvdec] [--blocking-sync]\n",
                      argv[0]);
         std::exit(1);
     }
@@ -86,6 +104,9 @@ struct FrameSlot {
     std::unique_ptr<TrtContext> trt;
     std::unique_ptr<GpuPostprocessor> gpu_post;  // only with --gpu-post
     cv::Mat frame;                // header over h_frame (no copy)
+#ifdef HAVE_NVDEC
+    GpuFrame gframe;              // --nvdec: NV12 surface in GPU memory, held until the slot is recycled
+#endif
 
     // per-frame data, filled as the frame moves through the stages
     long frame_idx = -1;
@@ -102,14 +123,29 @@ int main(int argc, char** argv) {
     TrtDetector det(args.engine);
     const int num_classes = det.num_channels_out() - 4;
 
-    cv::VideoCapture cap(args.input);
-    if (!cap.isOpened()) { std::fprintf(stderr, "cannot open %s\n", args.input.c_str()); return 1; }
-    const int W = static_cast<int>(cap.get(cv::CAP_PROP_FRAME_WIDTH));
-    const int H = static_cast<int>(cap.get(cv::CAP_PROP_FRAME_HEIGHT));
-    const double src_fps = cap.get(cv::CAP_PROP_FPS) > 0 ? cap.get(cv::CAP_PROP_FPS) : 30.0;
+    cv::VideoCapture cap;
+#ifdef HAVE_NVDEC
+    // Each slot may hold one decoded surface, so NVDEC needs `slots` extra surfaces.
+    std::unique_ptr<NvdecReader> nvdec;
+    if (args.nvdec) nvdec = std::make_unique<NvdecReader>(args.input, args.slots + 1);
+#endif
+    int W = 0, H = 0;
+    double fps_tag = 0;
+    if (!args.nvdec) {
+        cap.open(args.input);
+        if (!cap.isOpened()) { std::fprintf(stderr, "cannot open %s\n", args.input.c_str()); return 1; }
+        W = static_cast<int>(cap.get(cv::CAP_PROP_FRAME_WIDTH));
+        H = static_cast<int>(cap.get(cv::CAP_PROP_FRAME_HEIGHT));
+        fps_tag = cap.get(cv::CAP_PROP_FPS);
+    }
+#ifdef HAVE_NVDEC
+    else { W = nvdec->width(); H = nvdec->height(); fps_tag = nvdec->fps(); }
+#endif
+    const double src_fps = fps_tag > 0 ? fps_tag : 30.0;
     const size_t frame_bytes = size_t(W) * H * 3;
-    std::printf("input %dx%d @ %.1f fps, network %dx%d, slots/streams %d%s\n", W, H, src_fps,
-                det.input_w(), det.input_h(), args.slots, args.pace ? ", paced like a live camera" : "");
+    std::printf("input %dx%d @ %.1f fps, network %dx%d, slots/streams %d%s%s%s\n", W, H, src_fps,
+                det.input_w(), det.input_h(), args.slots, args.pace ? ", paced like a live camera" : "",
+                args.nvdec ? ", NVDEC decode" : ", CPU decode", args.blocking_sync ? ", blocking sync" : ", spin sync");
 
     cv::VideoWriter writer;
     if (!args.output.empty())
@@ -119,12 +155,18 @@ int main(int argc, char** argv) {
     for (int i = 0; i < args.slots; ++i) {
         auto s = std::make_unique<FrameSlot>();
         s->id = i;
-        CUDA_CHECK(cudaMallocHost(&s->h_frame, frame_bytes));
-        CUDA_CHECK(cudaMalloc(&s->d_frame, frame_bytes));
+        if (!args.nvdec) {  // NVDEC frames are already on the GPU: no frame buffers needed
+            CUDA_CHECK(cudaMallocHost(&s->h_frame, frame_bytes));
+            CUDA_CHECK(cudaMalloc(&s->d_frame, frame_bytes));
+        }
         CUDA_CHECK(cudaMallocHost(&s->h_output, sizeof(float) * det.output_count()));
         // Non-blocking streams don't implicitly synchronize with the legacy default stream.
         CUDA_CHECK(cudaStreamCreateWithFlags(&s->stream, cudaStreamNonBlocking));
-        for (auto& e : s->ev) CUDA_CHECK(cudaEventCreate(&e));
+        // ev[4] marks "frame done": the post thread waits on it. With --blocking-sync
+        // the waiting thread sleeps and the driver wakes it, instead of spinning.
+        for (int k = 0; k < 5; ++k)
+            CUDA_CHECK(cudaEventCreateWithFlags(&s->ev[k], (k == 4 && args.blocking_sync) ? cudaEventBlockingSync
+                                                                                         : cudaEventDefault));
         s->trt = det.create_context();
         if (args.gpu_post) s->gpu_post = std::make_unique<GpuPostprocessor>(num_classes, det.num_anchors(), 1024);
         slots.push_back(std::move(s));
@@ -168,12 +210,19 @@ int main(int argc, char** argv) {
 
             s->frame_idx = i;
             s->t_decode_start = now_ms();
-            s->frame = cv::Mat(H, W, CV_8UC3, s->h_frame);  // decode directly into pinned memory
-            if (!cap.read(s->frame)) break;
-            if (s->frame.data != s->h_frame) {  // OpenCV allocated its own buffer: copy it over
-                std::memcpy(s->h_frame, s->frame.data, frame_bytes);
-                s->frame = cv::Mat(H, W, CV_8UC3, s->h_frame);
-                ++pinned_misses;
+#ifdef HAVE_NVDEC
+            if (nvdec) {
+                if (!nvdec->read(s->gframe)) break;  // NV12 surface in GPU memory
+            } else
+#endif
+            {
+                s->frame = cv::Mat(H, W, CV_8UC3, s->h_frame);  // decode directly into pinned memory
+                if (!cap.read(s->frame)) break;
+                if (s->frame.data != s->h_frame) {  // OpenCV allocated its own buffer: copy it over
+                    std::memcpy(s->h_frame, s->frame.data, frame_bytes);
+                    s->frame = cv::Mat(H, W, CV_8UC3, s->h_frame);
+                    ++pinned_misses;
+                }
             }
             s->t_decode_end = now_ms();
             gpu_q.push(s);
@@ -189,9 +238,19 @@ int main(int argc, char** argv) {
         while (gpu_q.pop(s)) {
             CUDA_CHECK(cudaEventRecord(s->ev[0], s->stream));
             // pinned source -> truly asynchronous copy, handled by a copy engine
-            CUDA_CHECK(cudaMemcpyAsync(s->d_frame, s->h_frame, frame_bytes, cudaMemcpyHostToDevice, s->stream));
-            CUDA_CHECK(cudaEventRecord(s->ev[1], s->stream));
-            preprocess_gpu(s->d_frame, W, H, s->trt->input_device(), det.input_w(), det.input_h(), lb, s->stream);
+#ifdef HAVE_NVDEC
+            if (nvdec) {
+                CUDA_CHECK(cudaEventRecord(s->ev[1], s->stream));  // no h2d: frame already on the GPU
+                const GpuFrame& f = s->gframe;
+                preprocess_nv12_gpu(f.y(), f.y_pitch(), f.uv(), f.uv_pitch(), W, H, f.matrix(), f.full_range(),
+                                    s->trt->input_device(), det.input_w(), det.input_h(), lb, s->stream);
+            } else
+#endif
+            {
+                CUDA_CHECK(cudaMemcpyAsync(s->d_frame, s->h_frame, frame_bytes, cudaMemcpyHostToDevice, s->stream));
+                CUDA_CHECK(cudaEventRecord(s->ev[1], s->stream));
+                preprocess_gpu(s->d_frame, W, H, s->trt->input_device(), det.input_w(), det.input_h(), lb, s->stream);
+            }
             CUDA_CHECK(cudaEventRecord(s->ev[2], s->stream));
             s->trt->infer_async(s->stream);
             CUDA_CHECK(cudaEventRecord(s->ev[3], s->stream));
@@ -268,6 +327,9 @@ int main(int argc, char** argv) {
                              s->t_sink_start - t0, s->t_sink_end - t0);
             }
         }
+#ifdef HAVE_NVDEC
+        s->gframe.release();  // GPU is done with this frame: give the surface back to NVDEC
+#endif
         free_q.push(s);  // slot goes back to the pool
     }
     free_q.close();  // wakes the decode thread if it is still waiting for a slot
