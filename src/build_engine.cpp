@@ -5,6 +5,12 @@
 //   build_engine model.onnx out.engine --fp16               # FP16 allowed
 //   build_engine model.onnx out.engine --int8 --calib-list calib_list.txt
 //                [--calib-cache calib.cache] [--calib-max 500]
+//   build_engine model_dyn.onnx out.engine --fp16 --max-batch 8      # dynamic batch (Stage 4d)
+//
+// --max-batch: for an ONNX exported with a dynamic batch dimension. TensorRT
+// needs an "optimization profile": the range of shapes the engine must accept
+// (batch 1..N here) and the shape to tune kernels for (N). Height and width
+// are fixed to --imgsz (default 640).
 //
 // --int8 also enables FP16: layers TensorRT cannot (or should not) run in
 // INT8 fall back to FP16 instead of FP32.
@@ -45,6 +51,7 @@ int main(int argc, char** argv) {
     std::string onnx_path = argv[1], engine_path = argv[2], calib_list, calib_cache;
     bool fp16 = false, int8 = false;
     int calib_max = 500;
+    int max_batch = 8, imgsz = 640;
     for (int i = 3; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--fp16") fp16 = true;
@@ -52,6 +59,8 @@ int main(int argc, char** argv) {
         else if (a == "--calib-list" && i + 1 < argc) calib_list = argv[++i];
         else if (a == "--calib-cache" && i + 1 < argc) calib_cache = argv[++i];
         else if (a == "--calib-max" && i + 1 < argc) calib_max = std::atoi(argv[++i]);
+        else if (a == "--max-batch" && i + 1 < argc) max_batch = std::atoi(argv[++i]);
+        else if (a == "--imgsz" && i + 1 < argc) imgsz = std::atoi(argv[++i]);
         else { std::fprintf(stderr, "unknown or incomplete arg %s\n", a.c_str()); return 1; }
     }
     if (int8 && calib_list.empty() && calib_cache.empty()) {
@@ -73,6 +82,27 @@ int main(int argc, char** argv) {
     std::unique_ptr<IBuilderConfig> config(builder->createBuilderConfig());
     config->setMemoryPoolLimit(MemoryPoolType::kWORKSPACE, 1ULL << 30);  // 1 GiB scratch
     config->setProfilingVerbosity(ProfilingVerbosity::kDETAILED);       // per-layer info for inspect_engine
+
+    // Dynamic input dimensions (-1) need an optimization profile.
+    ITensor* input = network->getInput(0);
+    Dims dims = input->getDimensions();
+    bool dynamic = false;
+    for (int k = 0; k < dims.nbDims; ++k) dynamic |= dims.d[k] == -1;
+    if (dynamic) {
+        if (int8) {
+            std::fprintf(stderr, "INT8 calibration with dynamic shapes is not supported here; use a static ONNX\n");
+            return 1;
+        }
+        Dims mn = dims, opt = dims, mx = dims;
+        mn.d[0] = 1;  opt.d[0] = max_batch;  mx.d[0] = max_batch;  // batch range, tuned for the largest
+        for (int k = 2; k < 4; ++k) mn.d[k] = opt.d[k] = mx.d[k] = imgsz;
+        IOptimizationProfile* profile = builder->createOptimizationProfile();
+        profile->setDimensions(input->getName(), OptProfileSelector::kMIN, mn);
+        profile->setDimensions(input->getName(), OptProfileSelector::kOPT, opt);
+        profile->setDimensions(input->getName(), OptProfileSelector::kMAX, mx);
+        config->addOptimizationProfile(profile);
+        std::printf("dynamic input: profile batch 1..%d (tuned for %d), %dx%d\n", max_batch, max_batch, imgsz, imgsz);
+    }
 
     std::unique_ptr<ImageCalibrator> calibrator;
     if (fp16 || int8) config->setFlag(BuilderFlag::kFP16);  // allow FP16 kernels; TRT picks per layer

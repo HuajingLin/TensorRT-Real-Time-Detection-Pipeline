@@ -73,6 +73,7 @@ public:
     int width() const { return width_; }
     int height() const { return height_; }
     double fps() const { return fps_; }
+    bool live() const { return live_; }  // rtsp:// source: frames arrive in real time
 
 private:
     AVFormatContext* fmt_ = nullptr;
@@ -83,6 +84,7 @@ private:
     int width_ = 0, height_ = 0;
     double fps_ = 0;
     bool flushing_ = false;
+    bool live_ = false;
 };
 
 // Copy an NVDEC frame back to the CPU as BGR, for drawing and writing video.

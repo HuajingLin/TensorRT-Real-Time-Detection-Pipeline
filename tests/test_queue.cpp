@@ -41,6 +41,46 @@ int main() {
     c.close();
     waiter.join();
 
+    // 4. collect_batch: full batch when items are already waiting.
+    {
+        BlockingQueue<int> bq(64);
+        for (int i = 0; i < 10; ++i) bq.push(i);
+        std::vector<int> b;
+        collect_batch(bq, b, 4, std::chrono::microseconds(0));
+        expect(b.size() == 4 && b[0] == 0 && b[3] == 3, "collect_batch: 4 waiting items -> batch of 4, in order");
+    }
+    // 5. collect_batch with timeout 0 does not wait for stragglers.
+    {
+        BlockingQueue<int> bq(64);
+        bq.push(1);
+        std::vector<int> b;
+        auto t0 = std::chrono::steady_clock::now();
+        collect_batch(bq, b, 8, std::chrono::microseconds(0));
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        expect(b.size() == 1 && ms < 5, "collect_batch timeout 0: sends the single waiting item at once");
+    }
+    // 6. collect_batch waits up to the timeout and picks up late items, then stops.
+    {
+        BlockingQueue<int> bq(64);
+        std::thread prod([&] {
+            bq.push(0);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            bq.push(1);   // arrives within the 30 ms window
+            std::this_thread::sleep_for(std::chrono::milliseconds(80));
+            bq.push(2);   // arrives after the window
+            bq.close();
+        });
+        std::vector<int> b;
+        auto t0 = std::chrono::steady_clock::now();
+        collect_batch(bq, b, 8, std::chrono::milliseconds(30));
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        expect(b.size() == 2 && ms >= 25 && ms < 70, "collect_batch timeout 30 ms: takes the late item, stops at the deadline");
+        collect_batch(bq, b, 8, std::chrono::milliseconds(30));
+        expect(b.size() == 1 && b[0] == 2, "next batch gets the item that came after the deadline");
+        expect(!collect_batch(bq, b, 8, std::chrono::milliseconds(30)), "closed and empty -> returns false");
+        prod.join();
+    }
+
     std::printf(failures ? "\n%d FAILED\n" : "\nall tests passed\n", failures);
     return failures ? 1 : 0;
 }

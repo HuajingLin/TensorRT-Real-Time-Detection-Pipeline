@@ -11,6 +11,7 @@
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
+#include <libavutil/dict.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_cuda.h>
 #include <libavutil/pixdesc.h>
@@ -55,7 +56,16 @@ static AVPixelFormat pick_cuda_format(AVCodecContext*, const AVPixelFormat* form
 
 NvdecReader::NvdecReader(const std::string& url, int extra_surfaces) {
     // 1. Demuxer: opens the file/stream and splits it into compressed packets.
-    int r = avformat_open_input(&fmt_, url.c_str(), nullptr, nullptr);
+    // Live RTSP cameras: use TCP (no lost UDP packets -> no corrupted frames) and
+    // a 5 s timeout so a dead camera doesn't hang the program forever.
+    AVDictionary* opts = nullptr;
+    live_ = url.rfind("rtsp://", 0) == 0;
+    if (live_) {
+        av_dict_set(&opts, "rtsp_transport", "tcp", 0);
+        av_dict_set(&opts, "timeout", "5000000", 0);  // microseconds
+    }
+    int r = avformat_open_input(&fmt_, url.c_str(), nullptr, &opts);
+    av_dict_free(&opts);
     if (r < 0) throw std::runtime_error("NVDEC: cannot open " + url + ": " + av_err(r));
     if ((r = avformat_find_stream_info(fmt_, nullptr)) < 0)
         throw std::runtime_error("NVDEC: no stream info: " + av_err(r));

@@ -297,7 +297,8 @@ int main(int argc, char** argv) {
     });
 
     // ---- Thread 4 (main thread): sink -------------------------------------------
-    pthread_setname_np(pthread_self(), "sink");
+    // The sink runs on the main thread. We do NOT rename it: on Linux the main
+    // thread's name is the process name that `pgrep`/`ps` show.
     StageStats stats({"decode", "h2d", "preprocess", "inference", "d2h", "postprocess", "track", "draw_write",
                       "queue_wait", "end_to_end"});
     size_t total_tracks = 0;

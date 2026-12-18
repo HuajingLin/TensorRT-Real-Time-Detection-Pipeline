@@ -15,9 +15,10 @@ public:
 
     void add(const std::string& stage, double ms) { samples_[stage].push_back(ms); }
 
-    void print(int frames, double wall_seconds) const {
-        std::printf("\n%-14s %9s %9s %9s %9s\n", "stage", "mean(ms)", "p50(ms)", "p99(ms)", "max(ms)");
-        std::printf("--------------------------------------------------------\n");
+    // Table only: mean / p50 / p99 / max per row.
+    void print_table() const {
+        std::printf("\n%-14s %9s %9s %9s %9s %8s\n", "stage", "mean(ms)", "p50(ms)", "p99(ms)", "max(ms)", "samples");
+        std::printf("-----------------------------------------------------------------\n");
         for (const auto& name : order_) {
             auto it = samples_.find(name);
             if (it == samples_.end() || it->second.empty()) continue;
@@ -25,10 +26,14 @@ public:
             std::sort(v.begin(), v.end());
             double sum = 0;
             for (double x : v) sum += x;
-            std::printf("%-14s %9.3f %9.3f %9.3f %9.3f\n", name.c_str(), sum / v.size(),
-                        pct(v, 0.50), pct(v, 0.99), v.back());
+            std::printf("%-14s %9.3f %9.3f %9.3f %9.3f %8zu\n", name.c_str(), sum / v.size(), pct(v, 0.50),
+                        pct(v, 0.99), v.back(), v.size());
         }
-        std::printf("--------------------------------------------------------\n");
+        std::printf("-----------------------------------------------------------------\n");
+    }
+
+    void print(int frames, double wall_seconds) const {
+        print_table();
         std::printf("frames measured: %d, throughput: %.1f FPS\n", frames, frames / wall_seconds);
     }
 

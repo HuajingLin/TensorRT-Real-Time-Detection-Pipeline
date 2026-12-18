@@ -77,9 +77,12 @@ add_executable(inspect_engine src/inspect_engine.cpp)
 target_link_libraries(inspect_engine PRIVATE pipeline_core)
 
 # Stage 4b: CPU decode vs NVDEC decode must give the same network input
+# Stage 4d: many camera streams with batched inference (needs NVDEC)
 if(LIBAV_FOUND)
   add_executable(compare_decode src/compare_decode.cpp)
   target_link_libraries(compare_decode PRIVATE pipeline_core)
+  add_executable(det_multistream src/main_multistream.cpp)
+  target_link_libraries(det_multistream PRIVATE pipeline_core)
 endif()
 
 # Stage 4a: GPU postprocess must match the CPU path (needs a GPU to run)
