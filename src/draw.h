@@ -6,6 +6,7 @@
 #include <opencv2/imgproc.hpp>
 #include <vector>
 
+#include "byte_tracker.h"
 #include "common.h"
 
 inline const char* kCocoNames[80] = {
@@ -28,5 +29,18 @@ inline void draw(cv::Mat& img, const std::vector<Detection>& dets) {
         std::snprintf(label, sizeof(label), "%s %.2f", kCocoNames[d.class_id % 80], d.score);
         cv::putText(img, label, r.tl() + cv::Point(0, -4), cv::FONT_HERSHEY_SIMPLEX, 0.5,
                     cv::Scalar(0, 255, 0), 1);
+    }
+}
+
+// Tracks: one stable color per ID, label "#ID class".
+inline void draw_tracks(cv::Mat& img, const std::vector<TrackedObject>& tracks) {
+    for (const auto& t : tracks) {
+        unsigned h = static_cast<unsigned>(t.track_id) * 2654435761u;  // spread IDs over colors
+        cv::Scalar color(60 + (h & 0xFF) % 196, 60 + ((h >> 8) & 0xFF) % 196, 60 + ((h >> 16) & 0xFF) % 196);
+        cv::Rect r(cv::Point(int(t.x1), int(t.y1)), cv::Point(int(t.x2), int(t.y2)));
+        cv::rectangle(img, r, color, 2);
+        char label[64];
+        std::snprintf(label, sizeof(label), "#%d %s", t.track_id, kCocoNames[t.class_id % 80]);
+        cv::putText(img, label, r.tl() + cv::Point(0, -4), cv::FONT_HERSHEY_SIMPLEX, 0.5, color, 1);
     }
 }

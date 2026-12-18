@@ -14,6 +14,8 @@
 //
 //   --nvdec    (Stage 4b): hardware decode with NVDEC straight into GPU memory
 //              (NV12), fused NV12->RGB preprocess, no h2d copy of the frame.
+//   --track    (Stage 4c): ByteTrack multi-object tracking; boxes get stable IDs.
+//              Detection threshold drops to 0.1 so the tracker gets low-score boxes.
 //   --gpu-post (Stage 4a): decode + confidence filter on the GPU, copy back only
 //              the surviving boxes, NMS on the CPU. Default: everything on the CPU.
 #include <cuda_runtime.h>
@@ -21,6 +23,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <algorithm>
 #include <memory>
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
@@ -29,6 +32,7 @@
 #include <vector>
 
 #include "common.h"
+#include "byte_tracker.h"
 #include "draw.h"
 #ifdef HAVE_NVDEC
 #include "nvdec_reader.h"
@@ -45,6 +49,7 @@ struct Args {
     float conf = 0.25f;
     bool gpu_post = false;
     bool nvdec = false;
+    bool track = false;
 };
 
 static Args parse_args(int argc, char** argv) {
@@ -64,18 +69,15 @@ static Args parse_args(int argc, char** argv) {
         else if (k == "--conf") a.conf = static_cast<float>(std::atof(next().c_str()));
         else if (k == "--gpu-post") a.gpu_post = true;
         else if (k == "--nvdec") a.nvdec = true;
+        else if (k == "--track") a.track = true;
         else { std::fprintf(stderr, "unknown arg %s\n", k.c_str()); std::exit(1); }
     }
 #ifndef HAVE_NVDEC
     if (a.nvdec) { std::fprintf(stderr, "--nvdec: built without FFmpeg dev libraries (see setup_colab.sh)\n"); std::exit(1); }
 #endif
-    if (a.nvdec && !a.output.empty()) {
-        std::fprintf(stderr, "--output is not supported with --nvdec yet (frames live on the GPU)\n");
-        std::exit(1);
-    }
     if (a.engine.empty() || a.input.empty()) {
         std::fprintf(stderr, "usage: %s --engine E --input VIDEO [--output OUT.mp4] [--csv F] "
-                             "[--max-frames N] [--warmup N] [--conf C] [--gpu-post] [--nvdec]\n", argv[0]);
+                             "[--max-frames N] [--warmup N] [--conf C] [--gpu-post] [--nvdec] [--track]\n", argv[0]);
         std::exit(1);
     }
     return a;
@@ -137,6 +139,22 @@ int main(int argc, char** argv) {
     PostprocessConfig pp_cfg;
     pp_cfg.conf_threshold = args.conf;
 
+    // Stage 4c: tracker. ByteTrack needs the LOW-score boxes too, so the detector
+    // threshold drops to the tracker's low threshold.
+    std::unique_ptr<ByteTracker> tracker;
+    if (args.track) {
+        ByteTrackConfig tc;
+        tc.frame_rate = src_fps > 0 ? static_cast<float>(src_fps) : 30.f;
+        tracker = std::make_unique<ByteTracker>(tc);
+        pp_cfg.conf_threshold = std::min(pp_cfg.conf_threshold, tc.low_thresh);
+        std::printf("tracking: ByteTrack, detector conf lowered to %.2f, high %.2f, buffer %d frames at %.0f fps\n",
+                    pp_cfg.conf_threshold, tc.high_thresh, tc.track_buffer, tc.frame_rate);
+    }
+    size_t total_tracks = 0;
+#ifdef HAVE_NVDEC
+    std::vector<uint8_t> nv12_scratch;
+#endif
+
     // Stage 4a: GPU filter. Capacity 1024 is far above what conf 0.25 produces.
     std::unique_ptr<GpuPostprocessor> gpu_post;
     if (args.gpu_post) {
@@ -147,7 +165,7 @@ int main(int argc, char** argv) {
     int overflow_frames = 0;
 
     StageStats stats({"decode", "h2d", "preprocess", "inference", "gpu_filter", "d2h", "postprocess",
-                      "draw_write", "end_to_end"});
+                      "track", "draw_write", "end_to_end"});
 
     // ---- Main loop ---------------------------------------------------------
     cv::Mat frame;
@@ -215,11 +233,19 @@ int main(int argc, char** argv) {
         } else {
             dets = postprocess_yolo(h_output, num_classes, det.num_anchors(), lb, W, H, pp_cfg);
         }
+        // [6b] tracking (CPU): detections -> tracks with stable IDs
+        const double t3a = now_ms();
+        std::vector<TrackedObject> tracks;
+        if (tracker) tracks = tracker->update(dets);
         const double t3 = now_ms();
 
         // [7] draw + encode output video (optional; it is an "output sink" cost)
         if (writer.isOpened()) {
-            draw(frame, dets);
+#ifdef HAVE_NVDEC
+            if (nvdec) download_bgr(gframe, frame, nv12_scratch);  // frame is on the GPU: copy it back
+#endif
+            if (tracker) draw_tracks(frame, tracks);
+            else draw(frame, dets);
             writer.write(frame);
         }
         const double t4 = now_ms();
@@ -233,11 +259,13 @@ int main(int argc, char** argv) {
             stats.add("inference", g[2]);
             if (gpu_post) stats.add("gpu_filter", g[3]);
             stats.add("d2h", g[4]);
-            stats.add("postprocess", t3 - t2);
+            stats.add("postprocess", t3a - t2);
+            if (tracker) stats.add("track", t3 - t3a);
             stats.add("draw_write", t4 - t3);
             stats.add("end_to_end", t4 - t0);
             ++measured;
             total_dets += dets.size();
+            total_tracks += tracks.size();
         }
         ++frame_idx;
     }
@@ -249,6 +277,9 @@ int main(int argc, char** argv) {
     }
     stats.print(measured, wall_s);
     std::printf("avg detections/frame: %.1f\n", double(total_dets) / measured);
+    if (tracker)
+        std::printf("tracking: avg %.1f confirmed tracks/frame, %d track IDs created in total\n",
+                    double(total_tracks) / measured, tracker->total_ids());
     if (overflow_frames) std::printf("warning: GPU list overflowed on %d frames\n", overflow_frames);
     stats.write_csv(args.csv);
     std::printf("per-frame timings written to %s\n", args.csv.c_str());

@@ -16,10 +16,14 @@
 //           no pinned frame buffer and no h2d copy. (No --output in this mode.)
 //   --blocking-sync  the post thread SLEEPS while waiting for the GPU instead of
 //           spinning on a CPU core (cudaEventBlockingSync on the "frame done" event).
+//   --track     Stage 4c: ByteTrack in the sink thread (frames arrive in order there).
 //   --gpu-post  Stage 4a: confidence filter on the GPU, copy back only survivors.
 //           In the stats, "d2h" then means GPU filter + the small copy.
 #include <cuda_runtime.h>
 
+#include <pthread.h>
+
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -33,6 +37,7 @@
 
 #include "blocking_queue.h"
 #include "common.h"
+#include "byte_tracker.h"
 #include "draw.h"
 #ifdef HAVE_NVDEC
 #include "nvdec_reader.h"
@@ -51,6 +56,7 @@ struct Args {
     bool gpu_post = false;
     bool nvdec = false;
     bool blocking_sync = false;
+    bool track = false;
 };
 
 static Args parse_args(int argc, char** argv) {
@@ -74,18 +80,15 @@ static Args parse_args(int argc, char** argv) {
         else if (k == "--gpu-post") a.gpu_post = true;
         else if (k == "--nvdec") a.nvdec = true;
         else if (k == "--blocking-sync") a.blocking_sync = true;
+        else if (k == "--track") a.track = true;
         else { std::fprintf(stderr, "unknown arg %s\n", k.c_str()); std::exit(1); }
     }
 #ifndef HAVE_NVDEC
     if (a.nvdec) { std::fprintf(stderr, "--nvdec: built without FFmpeg dev libraries (see setup_colab.sh)\n"); std::exit(1); }
 #endif
-    if (a.nvdec && !a.output.empty()) {
-        std::fprintf(stderr, "--output is not supported with --nvdec yet (frames live on the GPU)\n");
-        std::exit(1);
-    }
     if (a.engine.empty() || a.input.empty() || a.slots < 1) {
         std::fprintf(stderr, "usage: %s --engine E --input VIDEO [--slots N] [--output OUT.mp4] "
-                             "[--csv F] [--timeline F] [--max-frames N] [--warmup N] [--conf C] [--pace] [--gpu-post] [--nvdec] [--blocking-sync]\n",
+                             "[--csv F] [--timeline F] [--max-frames N] [--warmup N] [--conf C] [--pace] [--gpu-post] [--nvdec] [--blocking-sync] [--track]\n",
                      argv[0]);
         std::exit(1);
     }
@@ -189,6 +192,16 @@ int main(int argc, char** argv) {
     PostprocessConfig pp_cfg;
     pp_cfg.conf_threshold = args.conf;
 
+    // Stage 4c: tracker, used only by the sink thread (one thread, frames in order).
+    std::unique_ptr<ByteTracker> tracker;
+    if (args.track) {
+        ByteTrackConfig tc;
+        tc.frame_rate = static_cast<float>(src_fps);
+        tracker = std::make_unique<ByteTracker>(tc);
+        pp_cfg.conf_threshold = std::min(pp_cfg.conf_threshold, tc.low_thresh);
+        std::printf("tracking: ByteTrack, detector conf lowered to %.2f\n", pp_cfg.conf_threshold);
+    }
+
     // Queues between stages. Capacity = number of slots, since no more frames can exist.
     BlockingQueue<FrameSlot*> free_q(args.slots), gpu_q(args.slots), post_q(args.slots), sink_q(args.slots);
     for (auto& s : slots) free_q.push(s.get());
@@ -197,7 +210,9 @@ int main(int argc, char** argv) {
     const double t_program_start = now_ms();
 
     // ---- Thread 1: decode ------------------------------------------------------
+    // Thread names show up in `top -H` and in debuggers (max 15 characters).
     std::thread decode_thread([&] {
+        pthread_setname_np(pthread_self(), "decode");
         for (long i = 0; args.max_frames < 0 || i < args.max_frames; ++i) {
             FrameSlot* s;
             if (!free_q.pop(s)) break;  // waits here when every slot is in use (backpressure)
@@ -234,6 +249,7 @@ int main(int argc, char** argv) {
     // Only *enqueues* work and moves on. Each slot has its own stream, so the GPU
     // can overlap frame N's copies with frame N-1's kernels.
     std::thread gpu_thread([&] {
+        pthread_setname_np(pthread_self(), "gpu_enqueue");
         FrameSlot* s;
         while (gpu_q.pop(s)) {
             CUDA_CHECK(cudaEventRecord(s->ev[0], s->stream));
@@ -267,6 +283,7 @@ int main(int argc, char** argv) {
 
     // ---- Thread 3: wait for GPU + postprocess -------------------------------------
     std::thread post_thread([&] {
+        pthread_setname_np(pthread_self(), "post");
         FrameSlot* s;
         while (post_q.pop(s)) {
             CUDA_CHECK(cudaEventSynchronize(s->ev[4]));  // block until this frame's d2h is done
@@ -280,8 +297,14 @@ int main(int argc, char** argv) {
     });
 
     // ---- Thread 4 (main thread): sink -------------------------------------------
-    StageStats stats({"decode", "h2d", "preprocess", "inference", "d2h", "postprocess", "draw_write",
+    pthread_setname_np(pthread_self(), "sink");
+    StageStats stats({"decode", "h2d", "preprocess", "inference", "d2h", "postprocess", "track", "draw_write",
                       "queue_wait", "end_to_end"});
+    size_t total_tracks = 0;
+    cv::Mat out_frame;  // NVDEC mode: frame downloaded for drawing
+#ifdef HAVE_NVDEC
+    std::vector<uint8_t> nv12_scratch;
+#endif
     FILE* tl = std::fopen(args.timeline.c_str(), "w");
     if (tl) std::fprintf(tl, "frame,decode_start,decode_end,gpu_start,gpu_end,post_start,post_end,sink_start,sink_end\n");
 
@@ -291,9 +314,22 @@ int main(int argc, char** argv) {
     FrameSlot* s;
     while (sink_q.pop(s)) {
         s->t_sink_start = now_ms();
+        // Tracking runs here: the sink is a single thread and receives frames in order,
+        // which is exactly what a tracker needs (frame N before frame N+1).
+        std::vector<TrackedObject> tracks;
+        if (tracker) tracks = tracker->update(s->dets);
+        const double t_track_end = now_ms();
         if (writer.isOpened()) {
-            draw(s->frame, s->dets);
-            writer.write(s->frame);
+            cv::Mat* img = &s->frame;
+#ifdef HAVE_NVDEC
+            if (nvdec) {  // frame is on the GPU: copy it back (still held by this slot)
+                download_bgr(s->gframe, out_frame, nv12_scratch);
+                img = &out_frame;
+            }
+#endif
+            if (tracker) draw_tracks(*img, tracks);
+            else draw(*img, s->dets);
+            writer.write(*img);
         }
         s->t_sink_end = now_ms();
 
@@ -311,13 +347,15 @@ int main(int argc, char** argv) {
             stats.add("inference", g[2]);
             stats.add("d2h", g[3]);
             stats.add("postprocess", post);
-            stats.add("draw_write", sink);
+            if (tracker) stats.add("track", t_track_end - s->t_sink_start);
+            stats.add("draw_write", s->t_sink_end - t_track_end);
             stats.add("queue_wait", e2e - work);  // time spent waiting between stages
             stats.add("end_to_end", e2e);
             if (measured == 0) first_done = s->t_sink_end;
             last_done = s->t_sink_end;
             ++measured;
             total_dets += s->dets.size();
+            total_tracks += tracks.size();
 
             if (tl) {
                 const double t0 = t_program_start;
@@ -346,6 +384,9 @@ int main(int argc, char** argv) {
     // Throughput from the completion times of measured frames.
     stats.print(measured, (last_done - first_done) / 1000.0 * measured / (measured - 1));
     std::printf("avg detections/frame: %.1f\n", double(total_dets) / measured);
+    if (tracker)
+        std::printf("tracking: avg %.1f confirmed tracks/frame, %d track IDs created in total\n",
+                    double(total_tracks) / measured, tracker->total_ids());
     if (pinned_misses > 0)
         std::printf("note: %d frames were decoded into OpenCV's own buffer and copied to pinned memory\n",
                     pinned_misses.load());

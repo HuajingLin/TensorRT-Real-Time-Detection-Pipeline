@@ -33,7 +33,9 @@ add_library(pipeline_core STATIC
   src/preprocess.cu
   src/postprocess.cpp
   src/gpu_postprocess.cu
-  src/int8_calibrator.cpp)
+  src/int8_calibrator.cpp
+  src/kalman_filter.cpp
+  src/byte_tracker.cpp)
 target_include_directories(pipeline_core PUBLIC src ${TRT_INCLUDE_DIR} ${OpenCV_INCLUDE_DIRS})
 target_link_libraries(pipeline_core PUBLIC ${TRT_NVINFER} ${OpenCV_LIBS} CUDA::cudart Threads::Threads)
 # Stage 4b: NVDEC decoding through FFmpeg's libraries (optional).
@@ -46,7 +48,8 @@ endif()
 if(LIBAV_FOUND)
   message(STATUS "FFmpeg libraries found: NVDEC support enabled")
   target_sources(pipeline_core PRIVATE src/nvdec_reader.cpp)
-  target_link_libraries(pipeline_core PUBLIC PkgConfig::LIBAV)
+  # CUDA driver API (cuCtxGetCurrent) to hand our CUDA context to FFmpeg.
+  target_link_libraries(pipeline_core PUBLIC PkgConfig::LIBAV CUDA::cuda_driver)
   target_compile_definitions(pipeline_core PUBLIC HAVE_NVDEC=1)
 else()
   message(STATUS "FFmpeg dev libraries not found: building without NVDEC (--nvdec disabled)")
@@ -84,6 +87,9 @@ add_executable(test_gpu_postprocess tests/test_gpu_postprocess.cu)
 target_link_libraries(test_gpu_postprocess PRIVATE pipeline_core)
 
 # CPU-only unit tests (no GPU needed)
+add_executable(test_tracker tests/test_tracker.cpp src/byte_tracker.cpp src/kalman_filter.cpp)
+target_include_directories(test_tracker PRIVATE src)
+
 add_executable(test_queue tests/test_queue.cpp)
 target_include_directories(test_queue PRIVATE src)
 target_link_libraries(test_queue PRIVATE Threads::Threads)

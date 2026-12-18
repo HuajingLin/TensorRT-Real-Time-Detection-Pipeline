@@ -27,7 +27,6 @@ ONNX model ──► TensorRT Builder ──► engine (INT8)
 ```
 (2) The COCO evaluation tool that scores FP32, FP16 and INT8 engines on the same 4,500 images.   
 (3) The engine inspector that shows which precision each layer actually runs in. 
-
 [stage-3](https://github.com/HuajingLin/TensorRT-Real-Time-Detection-Pipeline/wiki/Stage-3)
 
 - **Stage 4a** GPU postprocessing   
@@ -35,6 +34,16 @@ ONNX model ──► TensorRT Builder ──► engine (INT8)
 
 - **Stage 4b** NVDEC hardware decoding   
 [stage-4b](https://github.com/HuajingLin/TensorRT-Real-Time-Detection-Pipeline/wiki/Stage-4b)
+
+Progress so far
+                         FPS     What changed
+Stage 1, FP32, serial    180     baseline
+Stage 1, FP16	           226     FP16
+Stage 2, 4 slots         366     pipelining
+Stage 4b, NVDEC	    620     GPU postprocess + NVDEC
+
+- **Stage 4c** ByteTrack tracking   
+[stage-4c](https://github.com/HuajingLin/TensorRT-Real-Time-Detection-Pipeline/wiki/Stage-4c)
 
 ## Run it (Google Colab, T4)
 

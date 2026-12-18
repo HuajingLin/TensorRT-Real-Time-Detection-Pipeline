@@ -20,7 +20,9 @@
 #pragma once
 
 #include <cstdint>
+#include <opencv2/core.hpp>
 #include <string>
+#include <vector>
 
 struct AVFrame;
 struct AVFormatContext;
@@ -82,3 +84,8 @@ private:
     double fps_ = 0;
     bool flushing_ = false;
 };
+
+// Copy an NVDEC frame back to the CPU as BGR, for drawing and writing video.
+// This is the price of --output in NVDEC mode: a GPU->CPU copy of the NV12 frame
+// (1.5 bytes/pixel) plus a CPU color conversion. `scratch` is reused between calls.
+void download_bgr(const GpuFrame& f, cv::Mat& bgr, std::vector<uint8_t>& scratch);

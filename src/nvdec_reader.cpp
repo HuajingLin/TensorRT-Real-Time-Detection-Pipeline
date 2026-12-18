@@ -1,9 +1,11 @@
 // nvdec_reader.cpp - FFmpeg (libavformat + libavcodec) with the CUDA hwaccel.
 #include "nvdec_reader.h"
 
+#include <cuda.h>  // driver API: cuCtxGetCurrent
 #include <cuda_runtime.h>
 
 #include <cstdio>
+#include <opencv2/imgproc.hpp>
 #include <stdexcept>
 
 extern "C" {
@@ -14,9 +16,11 @@ extern "C" {
 #include <libavutil/pixdesc.h>
 }
 
-#ifndef AV_CUDA_USE_PRIMARY_CONTEXT
-#define AV_CUDA_USE_PRIMARY_CONTEXT (1 << 0)
-#endif
+#define CUDA_CHECK_RT(call)                                                                   \
+    do {                                                                                      \
+        cudaError_t e = (call);                                                               \
+        if (e != cudaSuccess) throw std::runtime_error(std::string("CUDA: ") + cudaGetErrorString(e)); \
+    } while (0)
 
 static std::string av_err(int code) {
     char buf[AV_ERROR_MAX_STRING_SIZE] = {};
@@ -75,11 +79,23 @@ NvdecReader::NvdecReader(const std::string& url, int extra_surfaces) {
     codec_->extra_hw_frames = extra_surfaces;  // we hold up to this many frames at once
     codec_->thread_count = 1;                  // hardware does the work; no CPU decode threads
 
-    // 3. CUDA device for FFmpeg. USE_PRIMARY_CONTEXT makes FFmpeg use the same
-    //    CUDA context as the CUDA runtime (our kernels, TensorRT), so the frame's
-    //    device pointers are directly usable by our code.
-    r = av_hwdevice_ctx_create(&hw_device_, AV_HWDEVICE_TYPE_CUDA, "0", nullptr, AV_CUDA_USE_PRIMARY_CONTEXT);
-    if (r < 0) throw std::runtime_error("NVDEC: cannot create CUDA device: " + av_err(r));
+    // 3. CUDA device for FFmpeg: hand it OUR context, so NVDEC's frames live in the
+    //    same CUDA context as our kernels and TensorRT, and their device pointers
+    //    are directly usable.
+    //    (av_hwdevice_ctx_create with AV_CUDA_USE_PRIMARY_CONTEXT would also share
+    //    the primary context, but FFmpeg insists on the BLOCKING_SYNC context flag
+    //    and refuses when TensorRT has already started the context with default
+    //    flags: "Primary context already active with incompatible flags".)
+    CUDA_CHECK_RT(cudaFree(nullptr));  // make sure the runtime's primary context exists and is current
+    CUcontext cu_ctx = nullptr;
+    if (cuCtxGetCurrent(&cu_ctx) != CUDA_SUCCESS || !cu_ctx)
+        throw std::runtime_error("NVDEC: no current CUDA context");
+    hw_device_ = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_CUDA);
+    auto* dev = reinterpret_cast<AVHWDeviceContext*>(hw_device_->data);
+    auto* cuda = static_cast<AVCUDADeviceContext*>(dev->hwctx);
+    cuda->cuda_ctx = cu_ctx;  // FFmpeg uses (and will not destroy) a context it did not create
+    if ((r = av_hwdevice_ctx_init(hw_device_)) < 0)
+        throw std::runtime_error("NVDEC: cannot init CUDA device: " + av_err(r));
     codec_->hw_device_ctx = av_buffer_ref(hw_device_);
 
     if ((r = avcodec_open2(codec_, codec, nullptr)) < 0)
@@ -139,4 +155,16 @@ bool NvdecReader::read(GpuFrame& out) {
         if (pkt_->stream_index == stream_) avcodec_send_packet(codec_, pkt_);
         av_packet_unref(pkt_);
     }
+}
+
+void download_bgr(const GpuFrame& f, cv::Mat& bgr, std::vector<uint8_t>& scratch) {
+    const int w = f.width(), h = f.height();
+    scratch.resize(size_t(w) * h * 3 / 2);  // NV12: Y plane + half-height UV plane, packed (pitch = width)
+    // cudaMemcpy2D copies row by row, so it removes the pitch padding.
+    CUDA_CHECK_RT(cudaMemcpy2D(scratch.data(), w, f.y(), f.y_pitch(), w, h, cudaMemcpyDeviceToHost));
+    CUDA_CHECK_RT(cudaMemcpy2D(scratch.data() + size_t(w) * h, w, f.uv(), f.uv_pitch(), w, h / 2,
+                               cudaMemcpyDeviceToHost));
+    cv::Mat nv12(h * 3 / 2, w, CV_8UC1, scratch.data());
+    // Our streams have BT.601 / limited tags in practice; OpenCV's NV12 converter uses the same.
+    cv::cvtColor(nv12, bgr, cv::COLOR_YUV2BGR_NV12);
 }
