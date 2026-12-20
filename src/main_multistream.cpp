@@ -20,8 +20,18 @@
 //   det_multistream --engine dyn.engine --input a.mp4 [--input b.mp4 ...] [--streams N]
 //                   [--batch 8] [--batch-timeout-ms 2] [--slots 3] [--no-pace]
 //                   [--max-frames N] [--warmup-s 2] [--track] [--conf 0.25] [--csv F]
+//                   [--arrival-log F]
 //   --streams N   open the (single) --input N times, like N identical cameras
 //   --no-pace     read files as fast as possible (throughput test, no drops)
+//   --batch-timeout-ms  default 0 = opportunistic batching: never wait for more
+//                 frames, but take every frame that is already waiting
+//   --arrival-log write, per frame, when it came out of the decoder and whether it
+//                 was dropped (plot with scripts/plot_arrivals.py)
+//
+// Startup is kept OUT of the measurement: before the clock starts, every
+// stream decodes one frame (creating its NVDEC decoder; for RTSP, waiting for
+// the first keyframe) and every batch size 1..B runs once through TensorRT.
+// Drops and latency are only counted after --warmup-s.
 #include <cuda_runtime.h>
 #include <pthread.h>
 
@@ -47,10 +57,10 @@
 #include "trt_detector.h"
 
 struct Args {
-    std::string engine, csv = "multistream.csv";
+    std::string engine, csv = "multistream.csv", arrival_log;
     std::vector<std::string> inputs;
     int streams = 0, batch = 8, slots = 3, max_frames = -1;
-    double batch_timeout_ms = 2.0, warmup_s = 2.0;
+    double batch_timeout_ms = 0.0, warmup_s = 2.0;
     float conf = 0.25f;
     bool pace = true, track = false;
 };
@@ -73,6 +83,7 @@ static Args parse_args(int argc, char** argv) {
         else if (k == "--warmup-s") a.warmup_s = std::atof(next().c_str());
         else if (k == "--conf") a.conf = static_cast<float>(std::atof(next().c_str()));
         else if (k == "--csv") a.csv = next();
+        else if (k == "--arrival-log") a.arrival_log = next();
         else if (k == "--no-pace") a.pace = false;
         else if (k == "--track") a.track = true;
         else { std::fprintf(stderr, "unknown arg %s\n", k.c_str()); std::exit(1); }
@@ -115,6 +126,9 @@ struct StreamState {
     std::unique_ptr<BlockingQueue<Frame*>> free_q;
     std::unique_ptr<ByteTracker> tracker;
     std::atomic<long> delivered{0}, dropped{0}, processed{0};
+    std::atomic<long> delivered_steady{0}, dropped_steady{0};  // after warm-up only
+    struct Arrival { long idx; double t; bool dropped; };
+    std::vector<Arrival> arrivals;  // written only by this stream's decode thread
     long last_idx = -1;  // post thread only: checks this stream's frames arrive in order
 };
 
@@ -172,11 +186,45 @@ int main(int argc, char** argv) {
         batches.push_back(std::move(b));
     }
 
+    // ---- Warm-up, before the clock starts ------------------------------------------
+    // (1) Decoders: NVDEC creates its hardware decoder on the first decoded frame,
+    //     and many decoders starting at once wait on each other in the driver.
+    //     RTSP streams also wait here for their first keyframe (a decoder can only
+    //     start at a keyframe; with a 60-frame GOP at 12 fps that can take 5 s).
+    {
+        double tw = now_ms();
+        std::vector<std::thread> warm;
+        for (int s = 0; s < N; ++s)
+            warm.emplace_back([&, s] {
+                GpuFrame g;
+                if (!streams[s]->reader->read(g)) std::fprintf(stderr, "stream %d: no first frame\n", s);
+            });
+        for (auto& t : warm) t.join();
+        std::printf("warm-up: first frame decoded on all %d streams in %.0f ms\n", N, now_ms() - tw);
+    }
+    // (2) TensorRT: run every batch size once on every context, so no first-use
+    //     cost (shape setup, lazily loaded kernels) lands inside the measurement.
+    {
+        double tw = now_ms();
+        for (auto& b : batches) {
+            CUDA_CHECK(cudaMemsetAsync(b->trt->input_device(), 0, sizeof(float) * det.input_count() * B, b->stream));
+            for (int n = 1; n <= B; ++n) {
+                b->trt->set_batch(n);
+                b->trt->infer_async(b->stream);
+            }
+            CUDA_CHECK(cudaStreamSynchronize(b->stream));
+        }
+        std::printf("warm-up: TensorRT batch sizes 1..%d on %zu contexts in %.0f ms\n", B, batches.size(),
+                    now_ms() - tw);
+    }
+
     BlockingQueue<Frame*> ready_q(static_cast<size_t>(N) * args.slots);
     std::atomic<int> decoders_running{N};
     const double t0 = now_ms();
+    const double warmup_end = t0 + args.warmup_s * 1000.0;
 
     // ---- Decode threads: one per stream ------------------------------------------
+    const bool log_arrivals = !args.arrival_log.empty();
     std::vector<std::thread> decoders;
     for (int s = 0; s < N; ++s) {
         decoders.emplace_back([&, s] {
@@ -201,11 +249,17 @@ int main(int argc, char** argv) {
                     // Behind: no free slot. Decode anyway (later frames reference it), then drop.
                     if (!st.reader->read(discard)) break;
                     discard.release();
+                    const double ta = now_ms();
                     ++st.delivered;
                     ++st.dropped;
+                    if (ta >= warmup_end) { ++st.delivered_steady; ++st.dropped_steady; }
+                    if (log_arrivals) st.arrivals.push_back({i, ta - t0, true});
                     continue;
                 }
                 if (!st.reader->read(f->gpu)) { st.free_q->push(f); break; }
+                const double ta = now_ms();
+                if (log_arrivals) st.arrivals.push_back({i, ta - t0, false});
+                if (ta >= warmup_end) ++st.delivered_steady;
                 if (!paced) t_avail = now_ms();  // live stream / no pacing: available when it arrived
                 f->idx = i;
                 f->t_avail = t_avail;
@@ -260,7 +314,6 @@ int main(int argc, char** argv) {
     std::vector<int> batch_hist(B + 1, 0);
     long measured_frames = 0, order_errors = 0;
     double first_done = 0, last_done = 0;
-    const double warmup_end = t0 + args.warmup_s * 1000.0;
     std::thread post([&] {
         pthread_setname_np(pthread_self(), "post");
         Batch* b;
@@ -316,16 +369,19 @@ int main(int argc, char** argv) {
     batch_stats.print_table();
     const double wall_s = std::max(1e-9, (last_done - first_done) / 1000.0);
     std::printf("total throughput: %.1f FPS over %ld frames\n", measured_frames / wall_s, measured_frames);
-    long delivered = 0, dropped = 0;
-    for (auto& st : streams) { delivered += st->delivered; dropped += st->dropped; }
+    long delivered = 0, dropped = 0, delivered_s = 0, dropped_s = 0;
+    for (auto& st : streams) {
+        delivered += st->delivered; dropped += st->dropped;
+        delivered_s += st->delivered_steady; dropped_s += st->dropped_steady;
+    }
     long batches_n = 0, frames_n = 0;
     for (int k = 1; k <= B; ++k) { batches_n += batch_hist[k]; frames_n += long(k) * batch_hist[k]; }
     std::printf("average batch size: %.2f  (histogram:", batches_n ? double(frames_n) / batches_n : 0.0);
     for (int k = 1; k <= B; ++k) std::printf(" %d:%d", k, batch_hist[k]);
     std::printf(")\n");
-    std::printf("per stream: %.1f FPS processed;  frames delivered %ld, dropped %ld (%.1f%%)\n",
-                measured_frames / wall_s / N, delivered, dropped,
-                delivered ? 100.0 * dropped / delivered : 0.0);
+    std::printf("per stream: %.1f FPS processed\n", measured_frames / wall_s / N);
+    std::printf("drops after warm-up: %ld of %ld frames (%.2f%%)   [whole run incl. warm-up: %ld of %ld]\n",
+                dropped_s, delivered_s, delivered_s ? 100.0 * dropped_s / delivered_s : 0.0, dropped, delivered);
     if (order_errors) std::printf("ERROR: %ld frames arrived out of order within their stream\n", order_errors);
     if (args.track) {
         int ids = 0;
@@ -333,6 +389,17 @@ int main(int argc, char** argv) {
         std::printf("tracking: %d track IDs created over %d streams\n", ids, N);
     }
     frame_stats.write_csv(args.csv);
+    if (log_arrivals) {
+        FILE* f = std::fopen(args.arrival_log.c_str(), "w");
+        if (f) {
+            std::fprintf(f, "stream,frame,t_ms,dropped\n");
+            for (int s = 0; s < N; ++s)
+                for (const auto& a : streams[s]->arrivals)
+                    std::fprintf(f, "%d,%ld,%.3f,%d\n", s, a.idx, a.t, a.dropped ? 1 : 0);
+            std::fclose(f);
+            std::printf("arrival log: %s\n", args.arrival_log.c_str());
+        }
+    }
 
     for (auto& b : batches) {
         b->trt.reset();

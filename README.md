@@ -37,9 +37,9 @@ ONNX model ──► TensorRT Builder ──► engine (INT8)
 ```
                          FPS     What changed
 Stage 1, FP32, serial    180     baseline
-Stage 1, FP16	           226     FP16
+Stage 1, FP16            226     FP16
 Stage 2, 4 slots         366     pipelining
-Stage 4b, NVDEC	    620     GPU postprocess + NVDEC
+Stage 4b, NVDEC          620     GPU postprocess + NVDEC
 ```
 - **Stage 4c** ByteTrack tracking   
 [stage-4c](https://github.com/HuajingLin/TensorRT-Real-Time-Detection-Pipeline/wiki/Stage-4c)
@@ -47,11 +47,17 @@ Stage 4b, NVDEC	    620     GPU postprocess + NVDEC
 	            without --track        with --track
 track stage	     —	                     0.004 ms (4 µs)
 FPS (serial)	     456.6                  445.0 (within noise)
-FPS (pipelined)    620 (Stage 4b)	       586.7 (within noise)
+FPS (pipelined)    620 (Stage 4b)         586.7 (within noise)
 ```
 - **Stage 4d** Multiple camera streams, batched inference   
 [stage-4d](https://github.com/HuajingLin/TensorRT-Real-Time-Detection-Pipeline/wiki/Stage-4d)
-
+```
+Batching: +48% throughput
+batch  total FPS     gpu_per_frame latency (no pacing)
+1      610.6	       2.40 ms       38.7 ms
+4      889.9 (+46%)  2.16 ms       24.8 ms
+8      904.1 (+48%)  1.96 ms       22.6 ms
+```
 ## Run it (Google Colab, T4)
 
 1. pick the **T4 GPU** runtime.   
